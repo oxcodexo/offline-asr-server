@@ -20,11 +20,10 @@ from pydantic import (
 )
 
 from asr_gateway.manifest import (
-    MODEL_ID_PATTERN,
     Manifest,
     ManifestError,
-    ModelRegistry,
     load_manifest,
+    validate_model_reference,
 )
 from asr_gateway.toml_io import TomlFileError, format_validation_errors, read_toml
 
@@ -101,14 +100,10 @@ class ApiKeySettings(BaseModel):
     ) -> list[str] | None:
         if values is None:
             return None
-        for value in values:
-            if not MODEL_ID_PATTERN.fullmatch(value):
-                raise ValueError(
-                    f"allowed model reference {value!r} must start with a lowercase "
-                    "letter or digit and contain only lowercase letters, digits, "
-                    "'.', '_' or '-'"
-                )
-        return values
+        return [
+            validate_model_reference(value, label="allowed model")
+            for value in values
+        ]
 
 
 class ApiSecrets(BaseModel):
@@ -250,7 +245,7 @@ def load_settings(config_path: Path, secrets_path: Path) -> Settings:
 
 
 def _validate_api_key_allowlists(secrets: Secrets, manifest: Manifest) -> None:
-    known = ModelRegistry(manifest.models).known_references
+    known = manifest.known_references
     for api_key in secrets.api.keys:
         if api_key.allowed_models is None:
             continue

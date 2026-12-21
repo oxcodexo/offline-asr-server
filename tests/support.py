@@ -82,16 +82,9 @@ def write_gateway_files(
     if api_keys is None:
         api_keys = [("tests", API_KEY)]
     secrets = root / "secrets.toml"
-    key_lines = ",\n".join(
-        f"  {{ label = {json.dumps(label)}, key = {json.dumps(key)} }}"
-        for label, key in api_keys
-    )
-    secrets.write_text(
-        "[api]\n"
-        f"keys = [\n{key_lines}\n]\n"
-        "\n[worker]\n"
-        f"internal_token = {json.dumps(INTERNAL_TOKEN)}\n",
-        encoding="utf-8",
+    write_secrets_file(
+        secrets,
+        keys=[{"label": label, "key": key} for label, key in api_keys],
     )
 
     return GatewayFiles(

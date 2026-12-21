@@ -34,6 +34,12 @@ ALLOWED_CAPABILITIES = frozenset(
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
 DEFAULT_IDLE_TTL_SECONDS = 900
 DEFAULT_CHUNK_MAX_SECONDS = 30.0
+DEFAULT_CAPABILITIES: dict[str, bool] = {
+    "segments": True,
+    "word_timestamps": False,
+    "diarization": False,
+    "translation": False,
+}
 
 
 class ManifestError(Exception):
@@ -44,7 +50,6 @@ class ManifestError(Exception):
 class AdapterSpec:
     """A known worker adapter and the snapshot files it requires."""
 
-    name: str
     runtime: str
     required_files: tuple[str, ...] = ()
     required_any_files: tuple[str, ...] = ()
@@ -52,31 +57,26 @@ class AdapterSpec:
 
 
 ADAPTERS: dict[str, AdapterSpec] = {
-    "fake": AdapterSpec(name="fake", runtime="fake", weight_suffix=None),
+    "fake": AdapterSpec(runtime="fake", weight_suffix=None),
     "fihria": AdapterSpec(
-        name="fihria",
         runtime="worker-qwen-hf",
         required_files=("config.json",),
         required_any_files=("tokenizer.json", "tokenizer_config.json"),
     ),
     "moulsot": AdapterSpec(
-        name="moulsot",
         runtime="worker-qwen-hf",
         required_files=("config.json",),
         required_any_files=("tokenizer.json", "tokenizer_config.json"),
     ),
     "voxtral-vllm": AdapterSpec(
-        name="voxtral-vllm",
         runtime="worker-vllm",
         required_files=("config.json", "params.json", "tekken.json"),
     ),
     "voxtral-realtime": AdapterSpec(
-        name="voxtral-realtime",
         runtime="worker-transformers5",
         required_files=("config.json", "params.json", "tekken.json"),
     ),
     "hf-generic": AdapterSpec(
-        name="hf-generic",
         runtime="worker-transformers5",
         required_files=("config.json",),
         required_any_files=(
@@ -108,19 +108,21 @@ class ModelEntry(BaseModel):
     idle_ttl_seconds: int = Field(default=DEFAULT_IDLE_TTL_SECONDS, ge=0)
     chunk_max_seconds: float = Field(default=DEFAULT_CHUNK_MAX_SECONDS, gt=0)
     languages: list[str] = Field(default_factory=list)
-    capabilities: dict[str, bool] = Field(default_factory=dict)
+    capabilities: dict[str, bool] = Field(
+        default_factory=lambda: dict(DEFAULT_CAPABILITIES)
+    )
     worker_concurrency: int = Field(default=1, ge=1)
     adapter_options: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("id")
     @classmethod
     def validate_id(cls, value: str) -> str:
-        return _validate_reference(value, label="model id")
+        return validate_model_reference(value, label="model id")
 
     @field_validator("aliases")
     @classmethod
     def validate_aliases(cls, values: list[str]) -> list[str]:
-        return [_validate_reference(value, label="alias") for value in values]
+        return [validate_model_reference(value, label="alias") for value in values]
 
     @field_validator("adapter")
     @classmethod
@@ -158,6 +160,16 @@ class Manifest(BaseModel):
     allow_gpu_oversubscription: bool = False
     models: list[ModelEntry] = Field(default_factory=list)
 
+    @property
+    def known_references(self) -> frozenset[str]:
+        """Every declared model ID and alias, including disabled templates."""
+
+        references: set[str] = set()
+        for entry in self.models:
+            references.add(entry.id)
+            references.update(entry.aliases)
+        return frozenset(references)
+
 
 class ModelRegistry:
     """Resolves enabled models by public ID or alias. There is no default model."""
@@ -175,14 +187,6 @@ class ModelRegistry:
     @property
     def enabled_models(self) -> list[ModelEntry]:
         return [entry for entry in self._entries if entry.enabled]
-
-    @property
-    def known_references(self) -> frozenset[str]:
-        references: set[str] = set()
-        for entry in self._entries:
-            references.add(entry.id)
-            references.update(entry.aliases)
-        return frozenset(references)
 
     def resolve(self, reference: str) -> ModelEntry | None:
         return self._by_reference.get(reference)
@@ -206,7 +210,7 @@ def load_manifest(path: Path) -> Manifest:
     return manifest
 
 
-def _validate_reference(value: str, *, label: str) -> str:
+def validate_model_reference(value: str, *, label: str) -> str:
     if not MODEL_ID_PATTERN.fullmatch(value):
         raise ValueError(
             f"{label} {value!r} must start with a lowercase letter or digit and contain "
@@ -223,9 +227,24 @@ def validate_manifest(manifest: Manifest) -> list[str]:
     """
 
     _validate_references(manifest)
+    _validate_capabilities(manifest)
     _validate_gpu_layout(manifest)
     _validate_enabled_snapshots(manifest)
     return _validate_reservations(manifest)
+
+
+def _validate_capabilities(manifest: Manifest) -> None:
+    unsupported = ("word_timestamps", "diarization", "translation")
+    for entry in manifest.models:
+        enabled_unsupported = [
+            name for name in unsupported if entry.capabilities.get(name, False)
+        ]
+        if enabled_unsupported:
+            listed = ", ".join(repr(name) for name in enabled_unsupported)
+            raise ManifestError(
+                f"model {entry.id!r} declares unsupported v1 capabilities: {listed}; "
+                "set them to false"
+            )
 
 
 def _validate_references(manifest: Manifest) -> None:

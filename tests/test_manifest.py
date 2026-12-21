@@ -193,7 +193,12 @@ def test_manifest_defaults_apply_to_minimal_entries(tmp_path: Path) -> None:
     assert entry.idle_ttl_seconds == 900
     assert entry.chunk_max_seconds == 30
     assert entry.languages == []
-    assert entry.capabilities == {}
+    assert entry.capabilities == {
+        "segments": True,
+        "word_timestamps": False,
+        "diarization": False,
+        "translation": False,
+    }
     assert entry.adapter_options == {}
     assert entry.worker_concurrency == 1
 
@@ -392,6 +397,21 @@ def test_unknown_capability_is_rejected(tmp_path: Path) -> None:
                     enabled=False,
                     adapter="fake",
                     capabilities={"segments": True, "telepathy": True},
+                ),
+            )
+        )
+
+
+def test_unsupported_v1_capability_cannot_be_enabled(tmp_path: Path) -> None:
+    with pytest.raises(ManifestError, match="unsupported v1 capabilities"):
+        load_manifest(
+            write_manifest(
+                tmp_path,
+                render_model(
+                    id="fake-echo",
+                    enabled=False,
+                    adapter="fake",
+                    capabilities={"segments": True, "diarization": True},
                 ),
             )
         )

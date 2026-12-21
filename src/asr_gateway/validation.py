@@ -59,7 +59,7 @@ def validate_requested_capabilities(
             code="unsupported_capability",
             param="timestamp_granularities[]",
         )
-    if "segment" in granularities and not model.capabilities.get("segments", True):
+    if "segment" in granularities and not model.capabilities.get("segments", False):
         raise ApiError(
             422,
             f"Model {model.id!r} does not support segment timestamps.",
@@ -91,17 +91,16 @@ def parse_adapter_options(raw: str | None) -> dict[str, Any]:
     try:
         parsed = json.loads(raw)
     except ValueError:
-        raise ApiError(
-            422,
-            "adapter_options must be a JSON object.",
-            code="invalid_adapter_options",
-            param="adapter_options",
-        ) from None
+        raise _invalid_adapter_options() from None
     if not isinstance(parsed, dict):
-        raise ApiError(
-            422,
-            "adapter_options must be a JSON object.",
-            code="invalid_adapter_options",
-            param="adapter_options",
-        )
+        raise _invalid_adapter_options()
     return cast(dict[str, Any], parsed)
+
+
+def _invalid_adapter_options() -> ApiError:
+    return ApiError(
+        422,
+        "adapter_options must be a JSON object.",
+        code="invalid_adapter_options",
+        param="adapter_options",
+    )

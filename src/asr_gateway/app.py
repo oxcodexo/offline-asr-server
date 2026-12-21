@@ -62,7 +62,7 @@ def create_app_from_settings(settings: Settings) -> FastAPI:
     install_request_context_middleware(app)
     install_exception_handlers(app)
 
-    v1 = APIRouter(prefix="/v1")
+    v1 = APIRouter(prefix="/v1", dependencies=[Depends(require_api_key)])
 
     @v1.get("/models")
     async def list_models(
