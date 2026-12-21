@@ -53,7 +53,10 @@ def write_gateway_files(
         'adapter = "fake"\n'
         f"path = {json.dumps(str(model_path))}\n"
         f"worker_url = {json.dumps(worker_url)}\n"
-        'languages = ["en"]\n'
+        "gpu_ids = [0]\n"
+        "gpu_memory_utilization = 0.9\n"
+        "tensor_parallel_size = 1\n"
+        'languages = ["en", "fr"]\n'
         "capabilities = { segments = true }\n",
         encoding="utf-8",
     )
@@ -97,6 +100,33 @@ def write_gateway_files(
         state=state,
         manifest=manifest,
         model_path=model_path,
+    )
+
+
+def write_secrets_file(path: Path, *, keys: list[dict[str, Any]]) -> None:
+    rendered_keys: list[str] = []
+    for api_key in keys:
+        fields = [
+            f"label = {json.dumps(api_key['label'])}",
+            f"key = {json.dumps(api_key['key'])}",
+        ]
+        if api_key.get("allowed_models") is not None:
+            fields.append(
+                f"allowed_models = {json.dumps(api_key['allowed_models'])}"
+            )
+        if api_key.get("rate_limit_per_minute") is not None:
+            fields.append(
+                f"rate_limit_per_minute = {api_key['rate_limit_per_minute']}"
+            )
+        rendered_keys.append("  { " + ", ".join(fields) + " }")
+    path.write_text(
+        "[api]\n"
+        "keys = [\n"
+        + ",\n".join(rendered_keys)
+        + "\n]\n"
+        "\n[worker]\n"
+        f"internal_token = {json.dumps(INTERNAL_TOKEN)}\n",
+        encoding="utf-8",
     )
 
 

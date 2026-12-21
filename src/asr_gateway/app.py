@@ -19,16 +19,22 @@ from asr_contracts import (
     WorkerTranscribeRequest,
 )
 from asr_gateway.auth import require_api_key
-from asr_gateway.config import Settings, load_settings
+from asr_gateway.config import ApiPrincipal, Settings, load_settings
 from asr_gateway.errors import ApiError, install_exception_handlers
 from asr_gateway.ingest import prepare_audio, safe_suffix, save_upload
 from asr_gateway.manifest import ModelRegistry
 from asr_gateway.middleware import install_request_context_middleware
+from asr_gateway.rate_limit import RateLimiter
 from asr_gateway.request_context import (
     get_registry,
     get_request_id,
     get_settings,
     get_worker_client,
+)
+from asr_gateway.validation import (
+    parse_adapter_options,
+    validate_language_hint,
+    validate_requested_capabilities,
 )
 from asr_gateway.worker_client import WorkerClient, WorkerError
 
@@ -50,15 +56,19 @@ def create_app_from_settings(settings: Settings) -> FastAPI:
         internal_token=settings.internal_token,
         request_timeout_seconds=settings.gateway.worker.request_timeout_seconds,
     )
+    app.state.rate_limiter = RateLimiter()
     app.state.created_at = int(time.time())
 
     install_request_context_middleware(app)
     install_exception_handlers(app)
 
-    v1 = APIRouter(prefix="/v1", dependencies=[Depends(require_api_key)])
+    v1 = APIRouter(prefix="/v1")
 
     @v1.get("/models")
-    async def list_models(request: Request) -> dict[str, object]:
+    async def list_models(
+        request: Request,
+        _principal: Annotated[ApiPrincipal, Depends(require_api_key)],
+    ) -> dict[str, object]:
         return {
             "object": "list",
             "data": [
@@ -67,6 +77,9 @@ def create_app_from_settings(settings: Settings) -> FastAPI:
                     "object": "model",
                     "created": request.app.state.created_at,
                     "owned_by": "asr-gateway",
+                    "aliases": list(model.aliases),
+                    "languages": list(model.languages),
+                    "capabilities": dict(model.capabilities),
                 }
                 for model in get_registry(request).enabled_models
             ],
@@ -77,8 +90,18 @@ def create_app_from_settings(settings: Settings) -> FastAPI:
         request: Request,
         file: Annotated[UploadFile, File()],
         model: Annotated[str, Form()],
+        principal: Annotated[ApiPrincipal, Depends(require_api_key)],
         language: Annotated[str | None, Form()] = None,
         response_format: Annotated[str, Form()] = "json",
+        timestamp_granularities: Annotated[list[str] | None, Form()] = None,
+        timestamp_granularities_bracketed: Annotated[
+            list[str] | None, Form(alias="timestamp_granularities[]")
+        ] = None,
+        diarization: Annotated[bool, Form()] = False,
+        diarize: Annotated[bool, Form()] = False,
+        task: Annotated[str, Form()] = "transcribe",
+        translation: Annotated[bool, Form()] = False,
+        adapter_options: Annotated[str | None, Form()] = None,
     ) -> Response:
         settings = get_settings(request)
         model_reference = model.strip()
@@ -99,6 +122,13 @@ def create_app_from_settings(settings: Settings) -> FastAPI:
                 param="model",
             )
         request.state.model_id = resolved_model.id
+        if not principal.allows_model(resolved_model.id, resolved_model.aliases):
+            raise ApiError(
+                403,
+                f"This API key is not allowed to use model {resolved_model.id!r}.",
+                code="model_not_allowed",
+                param="model",
+            )
 
         requested_format = response_format.strip().lower()
         if requested_format not in SUPPORTED_RESPONSE_FORMATS:
@@ -110,7 +140,21 @@ def create_app_from_settings(settings: Settings) -> FastAPI:
                 param="response_format",
             )
 
-        language_hint = language.strip() if language and language.strip() else None
+        language_hint = validate_language_hint(resolved_model, language)
+        requested_granularities = [
+            *(timestamp_granularities or []),
+            *(timestamp_granularities_bracketed or []),
+        ]
+        validate_requested_capabilities(
+            resolved_model,
+            timestamp_granularities=requested_granularities,
+            diarization=diarization,
+            diarize=diarize,
+            task=task,
+            translation=translation,
+        )
+        adapter_options_value = parse_adapter_options(adapter_options)
+
         limits = settings.gateway.limits
         work_directory = settings.state_directory / "requests" / uuid.uuid4().hex
         upload_path = work_directory / f"upload{safe_suffix(file.filename)}"
@@ -145,7 +189,10 @@ def create_app_from_settings(settings: Settings) -> FastAPI:
                         end=duration_seconds,
                     )
                 ],
-                options=WorkerTranscribeOptions(language=language_hint),
+                options=WorkerTranscribeOptions(
+                    language=language_hint,
+                    adapter_options=adapter_options_value,
+                ),
             )
             try:
                 result = await get_worker_client(request).transcribe(

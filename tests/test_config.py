@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from asr_gateway.config import ConfigError, LimitSettings, load_settings
-from tests.support import API_KEY, write_gateway_files
+from tests.support import API_KEY, write_gateway_files, write_secrets_file
 
 
 def test_loads_file_configuration_and_authenticates_keys(tmp_path: Path) -> None:
@@ -65,7 +65,9 @@ def test_enabled_model_requires_an_existing_directory(tmp_path: Path) -> None:
         "enabled = true\n"
         'adapter = "fake"\n'
         f"path = {json.dumps(str(tmp_path / 'missing-model'))}\n"
-        f"worker_url = {json.dumps('http://127.0.0.1:9001')}\n",
+        f"worker_url = {json.dumps('http://127.0.0.1:9001')}\n"
+        "gpu_ids = [0]\n"
+        "tensor_parallel_size = 1\n",
         encoding="utf-8",
     )
 
@@ -123,6 +125,127 @@ def test_duplicate_api_key_values_fail_without_leaking_the_secret(tmp_path: Path
     assert "first" in message
     assert "second" in message
     assert "sk-duplicate-secret" not in message
+
+
+def test_api_key_settings_support_allowlist_and_rate_limit(tmp_path: Path) -> None:
+    files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
+    write_secrets_file(
+        files.secrets,
+        keys=[
+            {
+                "label": "restricted",
+                "key": "sk-restricted-secret",
+                "allowed_models": ["fake-echo"],
+                "rate_limit_per_minute": 30,
+            }
+        ],
+    )
+
+    settings = load_settings(files.config, files.secrets)
+
+    api_key = settings.secrets.api.keys[0]
+    assert api_key.allowed_models == ["fake-echo"]
+    assert api_key.rate_limit_per_minute == 30
+    principal = settings.authenticate("sk-restricted-secret")
+    assert principal is not None
+    assert principal.label == "restricted"
+    assert principal.allowed_models == frozenset({"fake-echo"})
+    assert principal.rate_limit_per_minute == 30
+
+
+def test_api_key_settings_default_rate_limit_is_60(tmp_path: Path) -> None:
+    files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
+
+    settings = load_settings(files.config, files.secrets)
+
+    api_key = settings.secrets.api.keys[0]
+    assert api_key.allowed_models is None
+    assert api_key.rate_limit_per_minute == 60
+    principal = settings.authenticate(API_KEY)
+    assert principal is not None
+    assert principal.allowed_models is None
+    assert principal.rate_limit_per_minute == 60
+
+
+def test_api_key_allowlist_accepts_model_aliases(tmp_path: Path) -> None:
+    files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
+    files.manifest.write_text(
+        "[[models]]\n"
+        'id = "fake-echo"\n'
+        "enabled = false\n"
+        'aliases = ["echo"]\n'
+        'adapter = "fake"\n',
+        encoding="utf-8",
+    )
+    write_secrets_file(
+        files.secrets,
+        keys=[
+            {
+                "label": "alias-key",
+                "key": "sk-alias-secret",
+                "allowed_models": ["echo"],
+            }
+        ],
+    )
+
+    settings = load_settings(files.config, files.secrets)
+
+    assert settings.secrets.api.keys[0].allowed_models == ["echo"]
+
+
+def test_unknown_allowed_model_fails_at_startup_without_leaking_key(
+    tmp_path: Path,
+) -> None:
+    files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
+    write_secrets_file(
+        files.secrets,
+        keys=[
+            {
+                "label": "restricted",
+                "key": "sk-should-not-leak",
+                "allowed_models": ["fake-echo", "missing-model"],
+            }
+        ],
+    )
+
+    with pytest.raises(ConfigError) as error:
+        load_settings(files.config, files.secrets)
+
+    message = str(error.value)
+    assert "restricted" in message
+    assert "missing-model" in message
+    assert "sk-should-not-leak" not in message
+
+
+def test_invalid_rate_limit_fails_at_startup_without_leaking_key(
+    tmp_path: Path,
+) -> None:
+    files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
+    write_secrets_file(
+        files.secrets,
+        keys=[
+            {
+                "label": "restricted",
+                "key": "sk-should-not-leak",
+                "rate_limit_per_minute": 0,
+            }
+        ],
+    )
+
+    with pytest.raises(ConfigError) as error:
+        load_settings(files.config, files.secrets)
+
+    message = str(error.value)
+    assert "rate_limit_per_minute" in message
+    assert "sk-should-not-leak" not in message
+
+
+def test_api_key_values_do_not_appear_in_settings_repr(tmp_path: Path) -> None:
+    files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
+
+    settings = load_settings(files.config, files.secrets)
+
+    assert API_KEY not in repr(settings)
 
 
 def test_invalid_secret_value_does_not_leak_into_the_error(tmp_path: Path) -> None:

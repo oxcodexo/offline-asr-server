@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
@@ -18,8 +19,16 @@ from pydantic import (
     model_validator,
 )
 
-from asr_gateway.manifest import Manifest, ManifestError, load_manifest
+from asr_gateway.manifest import (
+    MODEL_ID_PATTERN,
+    Manifest,
+    ManifestError,
+    ModelRegistry,
+    load_manifest,
+)
 from asr_gateway.toml_io import TomlFileError, format_validation_errors, read_toml
+
+DEFAULT_RATE_LIMIT_PER_MINUTE = 60
 
 
 class ConfigError(Exception):
@@ -73,6 +82,10 @@ class ApiKeySettings(BaseModel):
 
     label: str = Field(min_length=1)
     key: SecretStr
+    allowed_models: list[str] | None = None
+    rate_limit_per_minute: int = Field(
+        default=DEFAULT_RATE_LIMIT_PER_MINUTE, ge=1
+    )
 
     @field_validator("key")
     @classmethod
@@ -80,6 +93,22 @@ class ApiKeySettings(BaseModel):
         if not value.get_secret_value():
             raise ValueError("API key must not be empty")
         return value
+
+    @field_validator("allowed_models")
+    @classmethod
+    def allowed_models_must_be_valid_references(
+        cls, values: list[str] | None
+    ) -> list[str] | None:
+        if values is None:
+            return None
+        for value in values:
+            if not MODEL_ID_PATTERN.fullmatch(value):
+                raise ValueError(
+                    f"allowed model reference {value!r} must start with a lowercase "
+                    "letter or digit and contain only lowercase letters, digits, "
+                    "'.', '_' or '-'"
+                )
+        return values
 
 
 class ApiSecrets(BaseModel):
@@ -131,6 +160,15 @@ class Secrets(BaseModel):
 @dataclass(frozen=True)
 class ApiPrincipal:
     label: str
+    allowed_models: frozenset[str] | None = None
+    rate_limit_per_minute: int = DEFAULT_RATE_LIMIT_PER_MINUTE
+
+    def allows_model(self, model_id: str, aliases: Sequence[str] = ()) -> bool:
+        if self.allowed_models is None:
+            return True
+        return model_id in self.allowed_models or any(
+            alias in self.allowed_models for alias in aliases
+        )
 
 
 @dataclass(frozen=True)
@@ -146,7 +184,16 @@ class Settings:
             if hmac.compare_digest(
                 api_key.key.get_secret_value().encode("utf-8"), presented
             ):
-                return ApiPrincipal(label=api_key.label)
+                allowed = (
+                    None
+                    if api_key.allowed_models is None
+                    else frozenset(api_key.allowed_models)
+                )
+                return ApiPrincipal(
+                    label=api_key.label,
+                    allowed_models=allowed,
+                    rate_limit_per_minute=api_key.rate_limit_per_minute,
+                )
         return None
 
     @property
@@ -189,6 +236,8 @@ def load_settings(config_path: Path, secrets_path: Path) -> Settings:
     except ManifestError as exc:
         raise ConfigError(str(exc)) from None
 
+    _validate_api_key_allowlists(secrets, manifest)
+
     state_directory = gateway.state.directory
     _prepare_state_directory(state_directory)
 
@@ -198,6 +247,23 @@ def load_settings(config_path: Path, secrets_path: Path) -> Settings:
         manifest=manifest,
         state_directory=state_directory,
     )
+
+
+def _validate_api_key_allowlists(secrets: Secrets, manifest: Manifest) -> None:
+    known = ModelRegistry(manifest.models).known_references
+    for api_key in secrets.api.keys:
+        if api_key.allowed_models is None:
+            continue
+        unknown = [
+            reference
+            for reference in api_key.allowed_models
+            if reference not in known
+        ]
+        if unknown:
+            listed = ", ".join(repr(reference) for reference in unknown)
+            raise ConfigError(
+                f"API key {api_key.label!r} allows unknown model reference(s): {listed}"
+            )
 
 
 def _resolve_path(base: Path, path: Path) -> Path:

@@ -7,7 +7,7 @@ from fastapi import Request
 from asr_contracts.http import parse_bearer_token
 from asr_gateway.config import ApiPrincipal
 from asr_gateway.errors import ApiError
-from asr_gateway.request_context import get_settings
+from asr_gateway.request_context import get_rate_limiter, get_settings
 
 
 async def require_api_key(request: Request) -> ApiPrincipal:
@@ -37,4 +37,15 @@ async def require_api_key(request: Request) -> ApiPrincipal:
             headers={"WWW-Authenticate": "Bearer"},
         )
     request.state.api_key_label = principal.label
+    retry_after = get_rate_limiter(request).check(
+        principal.label, principal.rate_limit_per_minute
+    )
+    if retry_after is not None:
+        raise ApiError(
+            429,
+            "Rate limit exceeded for this API key. Retry after the limit window.",
+            error_type="rate_limit_error",
+            code="rate_limit_exceeded",
+            headers={"Retry-After": str(retry_after)},
+        )
     return principal

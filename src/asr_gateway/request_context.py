@@ -8,6 +8,7 @@ from fastapi import Request
 
 from asr_gateway.config import Settings
 from asr_gateway.manifest import ModelRegistry
+from asr_gateway.rate_limit import RateLimiter
 from asr_gateway.worker_client import WorkerClient
 
 
@@ -21,6 +22,10 @@ def get_registry(request: Request) -> ModelRegistry:
 
 def get_worker_client(request: Request) -> WorkerClient:
     return cast(WorkerClient, request.app.state.worker_client)
+
+
+def get_rate_limiter(request: Request) -> RateLimiter:
+    return cast(RateLimiter, request.app.state.rate_limiter)
 
 
 def get_request_id(request: Request) -> str:

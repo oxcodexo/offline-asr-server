@@ -25,6 +25,8 @@ class WorkerClient:
     async def transcribe(
         self, model: ModelEntry, request: WorkerTranscribeRequest
     ) -> WorkerTranscribeResponse:
+        if model.worker_url is None:
+            raise WorkerError("model has no worker endpoint configured")
         headers = {"Authorization": f"Bearer {self._internal_token}"}
         timeout = httpx.Timeout(self._request_timeout_seconds, connect=5.0)
         try:

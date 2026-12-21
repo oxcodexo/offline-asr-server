@@ -1,17 +1,158 @@
-# Minimal model manifest example.
+# Model manifest example.
 #
-# The fake worker is useful for local development and the default test harness.
-# It ships disabled because enabled models require an existing snapshot directory.
-# To use it locally:
-#   1. mkdir -p /models/fake-echo
-#   2. set enabled = true below
-#   3. run: uv run asr-fake-worker --port 9001 --token <internal-token>
+# Every model is declared as a [[models]] entry. Entries with enabled = false
+# are templates: they ignore path and snapshot-file requirements so the file
+# loads before weights are present. To enable a model:
+#   1. Place a complete BF16 Hugging Face snapshot in a local directory.
+#   2. Set path to that absolute host directory.
+#   3. Set enabled = true and choose gpu_ids / gpu_memory_utilization.
+#
+# GPU reservations are summed per GPU across all enabled models and must stay
+# at or below 1.0. Set allow_gpu_oversubscription = true only for intentional
+# oversubscription; it turns the reservation error into a startup warning.
+#
+# Known adapters: fake, fihria, moulsot, voxtral-vllm, voxtral-realtime,
+# hf-generic. Known capabilities: segments, word_timestamps, diarization,
+# translation, native_long_form.
 
+allow_gpu_oversubscription = false
+
+# Local development / test fake worker. Ships disabled like every other entry.
 [[models]]
 id = "fake-echo"
 enabled = false
 adapter = "fake"
 path = "/models/fake-echo"
 worker_url = "http://127.0.0.1:9001"
+gpu_ids = [0]
+gpu_memory_utilization = 0.05
+tensor_parallel_size = 1
+preload = false
+idle_ttl_seconds = 900
+chunk_max_seconds = 30
+worker_concurrency = 1
 languages = ["en"]
-capabilities = { segments = true }
+capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false }
+adapter_options = {}
+
+# --- worker-qwen-hf: fihrIA-ASR and MoulSot (Moroccan Darija / Arabic) ---
+
+[[models]]
+id = "fihria-asr-0.6b"
+enabled = false
+adapter = "fihria"
+path = "/models/fihria-asr-0.6b"
+gpu_ids = [0]
+gpu_memory_utilization = 0.15
+tensor_parallel_size = 1
+preload = false
+idle_ttl_seconds = 900
+chunk_max_seconds = 30
+worker_concurrency = 1
+languages = ["ar", "ary"]
+capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false }
+adapter_options = {}
+
+[[models]]
+id = "fihria-asr-1.7b"
+enabled = false
+adapter = "fihria"
+path = "/models/fihria-asr-1.7b"
+gpu_ids = [0]
+gpu_memory_utilization = 0.20
+tensor_parallel_size = 1
+preload = false
+idle_ttl_seconds = 900
+chunk_max_seconds = 30
+worker_concurrency = 1
+languages = ["ar", "ary"]
+capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false }
+adapter_options = {}
+
+[[models]]
+id = "moulsot-0.3"
+enabled = false
+adapter = "moulsot"
+path = "/models/moulsot-0.3"
+gpu_ids = [0]
+gpu_memory_utilization = 0.20
+tensor_parallel_size = 1
+preload = false
+idle_ttl_seconds = 900
+chunk_max_seconds = 30
+worker_concurrency = 1
+languages = ["ar", "ary"]
+capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false }
+adapter_options = {}
+
+# --- worker-vllm: Voxtral Mini 3B and Small 24B ---
+# Raise chunk_max_seconds when longer model context is worth coarser segments.
+# For Voxtral Small on one H200 keep gpu_ids = [0]; to span both GPUs use
+# gpu_ids = [0, 1] with tensor_parallel_size = 2 and a lower utilization.
+
+[[models]]
+id = "voxtral-mini-3b"
+enabled = false
+adapter = "voxtral-vllm"
+path = "/models/voxtral-mini-3b"
+gpu_ids = [0]
+gpu_memory_utilization = 0.25
+tensor_parallel_size = 1
+preload = false
+idle_ttl_seconds = 900
+chunk_max_seconds = 30
+worker_concurrency = 1
+languages = ["en", "es", "fr", "pt", "hi", "de", "nl", "it"]
+capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false }
+adapter_options = {}
+
+[[models]]
+id = "voxtral-small-24b"
+enabled = false
+adapter = "voxtral-vllm"
+path = "/models/voxtral-small-24b"
+gpu_ids = [0]
+gpu_memory_utilization = 0.55
+tensor_parallel_size = 1
+preload = false
+idle_ttl_seconds = 900
+chunk_max_seconds = 30
+worker_concurrency = 1
+languages = ["en", "es", "fr", "pt", "hi", "de", "nl", "it"]
+capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false }
+adapter_options = {}
+
+# --- worker-transformers5: Voxtral Realtime 4B offline batch ---
+# Streaming over /v1/realtime is phase 2 and is not advertised here.
+
+[[models]]
+id = "voxtral-realtime-4b"
+enabled = false
+adapter = "voxtral-realtime"
+path = "/models/voxtral-realtime-4b"
+gpu_ids = [0]
+gpu_memory_utilization = 0.30
+tensor_parallel_size = 1
+preload = false
+idle_ttl_seconds = 900
+chunk_max_seconds = 30
+worker_concurrency = 1
+languages = ["en", "fr", "es", "de", "ru", "zh", "ja", "it", "pt", "nl", "ar", "hi", "ko"]
+capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false }
+adapter_options = {}
+
+[[models]]
+id = "voxtral-realtime-4b-arabic"
+enabled = false
+adapter = "voxtral-realtime"
+path = "/models/voxtral-realtime-4b-arabic"
+gpu_ids = [0]
+gpu_memory_utilization = 0.30
+tensor_parallel_size = 1
+preload = false
+idle_ttl_seconds = 900
+chunk_max_seconds = 30
+worker_concurrency = 1
+languages = ["en", "fr", "es", "de", "ru", "zh", "ja", "it", "pt", "nl", "ar", "hi", "ko"]
+capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false }
+adapter_options = {}
