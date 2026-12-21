@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from pathlib import Path
+
+WAV_HEADER_BYTES = 44
 
 
 class AudioProbeError(Exception):
@@ -30,18 +33,12 @@ def probe_duration(path: Path) -> float:
         "json",
         str(path),
     ]
-    try:
-        result = subprocess.run(
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise AudioProbeError("could not run ffprobe") from exc
-    if result.returncode != 0:
-        raise AudioProbeError("ffprobe rejected the audio file")
+    result = _run_command(
+        command,
+        timeout=60,
+        error=AudioProbeError,
+        message="ffprobe could not read the audio file",
+    )
 
     try:
         payload = json.loads(result.stdout)
@@ -58,7 +55,7 @@ def probe_duration(path: Path) -> float:
             duration = _parse_duration(stream.get("duration"))
             if duration is not None:
                 break
-    if duration is None or duration <= 0:
+    if duration is None:
         raise AudioProbeError("could not determine audio duration")
     return duration
 
@@ -88,24 +85,40 @@ def normalize_to_wav_16k_mono(source: Path, destination: Path) -> None:
         "wav",
         str(destination),
     ]
+    _run_command(
+        command,
+        timeout=600,
+        error=AudioNormalizeError,
+        message="ffmpeg could not decode the audio file",
+    )
+    try:
+        size = destination.stat().st_size
+    except OSError as exc:
+        raise AudioNormalizeError("ffmpeg produced no output") from exc
+    if size <= WAV_HEADER_BYTES:
+        raise AudioNormalizeError("ffmpeg produced an empty WAV file")
+
+
+def _run_command(
+    command: list[str],
+    *,
+    timeout: float,
+    error: type[Exception],
+    message: str,
+) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(
             command,
             check=False,
             capture_output=True,
             text=True,
-            timeout=600,
+            timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise AudioNormalizeError("could not run ffmpeg") from exc
+        raise error(message) from exc
     if result.returncode != 0:
-        raise AudioNormalizeError("ffmpeg could not decode the audio file")
-    try:
-        size = destination.stat().st_size
-    except OSError as exc:
-        raise AudioNormalizeError("ffmpeg produced no output") from exc
-    if size <= 44:
-        raise AudioNormalizeError("ffmpeg produced an empty WAV file")
+        raise error(message)
+    return result
 
 
 def _parse_duration(value: object) -> float | None:
@@ -115,6 +128,6 @@ def _parse_duration(value: object) -> float | None:
         duration = float(value)
     except ValueError:
         return None
-    if duration != duration or duration <= 0:
+    if math.isnan(duration) or duration <= 0:
         return None
     return duration

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from asr_gateway import create_app
 from tests.support import (
     GatewayFiles,
+    assert_no_files,
     control_fake_worker,
     fake_worker_last_request,
     fake_worker_state,
@@ -116,7 +117,7 @@ def test_staging_audio_is_deleted_after_success(
     response = post_audio(client, auth_headers, audio)
 
     assert response.status_code == 200, response.text
-    assert not [path for path in gateway_files.state.rglob("*") if path.is_file()]
+    assert_no_files(gateway_files.state)
 
 
 def test_staging_audio_is_deleted_after_worker_failure(
@@ -134,7 +135,7 @@ def test_staging_audio_is_deleted_after_worker_failure(
     assert response.status_code == 503
     assert response.headers["retry-after"] == "5"
     assert response.json()["error"]["code"] == "worker_unavailable"
-    assert not [path for path in gateway_files.state.rglob("*") if path.is_file()]
+    assert_no_files(gateway_files.state)
 
 
 def test_audio_over_the_sync_cap_is_rejected_with_jobs_guidance(
@@ -156,7 +157,34 @@ def test_audio_over_the_sync_cap_is_rejected_with_jobs_guidance(
     assert error["code"] == "sync_duration_exceeded"
     assert error["param"] == "file"
     assert "/v1/jobs" in error["message"]
-    assert not [path for path in files.state.rglob("*") if path.is_file()]
+    assert_no_files(files.state)
+
+
+def test_normalized_duration_is_rechecked_against_the_sync_cap(
+    tmp_path: Path,
+    worker_url: str,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = write_gateway_files(
+        tmp_path, worker_url=worker_url, sync_max_duration_seconds=1.0
+    )
+    app = create_app(files.config, files.secrets)
+    audio = generate_audio(tmp_path / "clip.wav", seconds=0.5)
+    probes = iter([0.5, 2.0])
+
+    def fake_probe(_path: Path) -> float:
+        return next(probes)
+
+    monkeypatch.setattr("asr_gateway.ingest.probe_duration", fake_probe)
+
+    with TestClient(app) as client:
+        response = post_audio(client, auth_headers, audio)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "sync_duration_exceeded"
+    assert fake_worker_state(worker_url)["request_count"] == 0
+    assert_no_files(files.state)
 
 
 def test_upload_over_the_size_cap_is_rejected(
@@ -176,7 +204,7 @@ def test_upload_over_the_size_cap_is_rejected(
     error = response.json()["error"]
     assert error["code"] == "file_too_large"
     assert error["param"] == "file"
-    assert not [path for path in files.state.rglob("*") if path.is_file()]
+    assert_no_files(files.state)
 
 
 def test_unsupported_audio_is_rejected(
@@ -192,7 +220,7 @@ def test_unsupported_audio_is_rejected(
 
     assert response.status_code == 415
     assert response.json()["error"]["code"] == "unsupported_audio_format"
-    assert not [path for path in gateway_files.state.rglob("*") if path.is_file()]
+    assert_no_files(gateway_files.state)
 
 
 def test_empty_upload_is_rejected(

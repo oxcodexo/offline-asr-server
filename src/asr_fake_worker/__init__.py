@@ -27,31 +27,26 @@ from asr_contracts import (
     WorkerCapabilities,
     WorkerChunk,
     WorkerChunkResult,
+    WorkerErrorDetail,
+    WorkerErrorEnvelope,
     WorkerHealth,
     WorkerTranscribeRequest,
     WorkerTranscribeResponse,
 )
+from asr_contracts.http import http_error_code, parse_bearer_token
 
 WORKER_VERSION = "0.1.0"
 WORKER_NAME = "fake"
+DEFAULT_DELAY_SECONDS = 0.0
+DEFAULT_FAILURE_STATUS = 500
+DEFAULT_FAILURE_MESSAGE = "fake worker injected failure"
 
 
-class WorkerRequestError(Exception):
+class WorkerHttpError(Exception):
     def __init__(self, message: str, status_code: int = 422) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
-
-
-@dataclass
-class FakeWorkerState:
-    delay_seconds: float = 0.0
-    fail_next: int = 0
-    failure_status: int = 500
-    failure_message: str = "fake worker injected failure"
-    request_count: int = 0
-    last_request: dict[str, Any] | None = None
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class FakeWorkerControl(BaseModel):
@@ -63,27 +58,74 @@ class FakeWorkerControl(BaseModel):
     failure_message: str | None = None
 
 
+@dataclass
+class FakeWorkerState:
+    delay_seconds: float = DEFAULT_DELAY_SECONDS
+    fail_next: int = 0
+    failure_status: int = DEFAULT_FAILURE_STATUS
+    failure_message: str = DEFAULT_FAILURE_MESSAGE
+    request_count: int = 0
+    last_request: dict[str, Any] | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def reset(self) -> None:
+        self.delay_seconds = DEFAULT_DELAY_SECONDS
+        self.fail_next = 0
+        self.failure_status = DEFAULT_FAILURE_STATUS
+        self.failure_message = DEFAULT_FAILURE_MESSAGE
+        self.request_count = 0
+        self.last_request = None
+
+    def apply(self, control: FakeWorkerControl) -> None:
+        if control.delay_seconds is not None:
+            self.delay_seconds = control.delay_seconds
+        if control.fail_next is not None:
+            self.fail_next = control.fail_next
+        if control.failure_status is not None:
+            self.failure_status = control.failure_status
+        if control.failure_message is not None:
+            self.failure_message = control.failure_message
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "delay_seconds": self.delay_seconds,
+            "fail_next": self.fail_next,
+            "failure_status": self.failure_status,
+            "failure_message": self.failure_message,
+            "request_count": self.request_count,
+        }
+
+
+def _worker_error_response(
+    status_code: int, message: str, *, code: str
+) -> JSONResponse:
+    envelope = WorkerErrorEnvelope(
+        error=WorkerErrorDetail(message=message, type="worker_error", code=code)
+    )
+    return JSONResponse(status_code=status_code, content=envelope.model_dump())
+
+
 def _check_chunk(chunk: WorkerChunk) -> None:
     path = Path(chunk.path)
     if not path.is_file():
-        raise WorkerRequestError(f"chunk file does not exist: {chunk.id}")
+        raise WorkerHttpError(f"chunk file does not exist: {chunk.id}")
     if chunk.end <= chunk.start:
-        raise WorkerRequestError(f"chunk end must be after start: {chunk.id}")
+        raise WorkerHttpError(f"chunk end must be after start: {chunk.id}")
     try:
         with wave.open(str(path), "rb") as wav:
             if wav.getframerate() != 16_000:
-                raise WorkerRequestError(
+                raise WorkerHttpError(
                     f"chunk {chunk.id} must be 16 kHz, got {wav.getframerate()} Hz"
                 )
             if wav.getnchannels() != 1:
-                raise WorkerRequestError(
+                raise WorkerHttpError(
                     f"chunk {chunk.id} must be mono, got {wav.getnchannels()} channels"
                 )
             duration = wav.getnframes() / wav.getframerate()
     except (wave.Error, EOFError) as exc:
-        raise WorkerRequestError(f"chunk {chunk.id} is not a valid WAV file") from exc
+        raise WorkerHttpError(f"chunk {chunk.id} is not a valid WAV file") from exc
     if chunk.end > duration + 0.05:
-        raise WorkerRequestError(
+        raise WorkerHttpError(
             f"chunk {chunk.id} ends at {chunk.end:.3f}s beyond file duration {duration:.3f}s"
         )
 
@@ -93,10 +135,10 @@ def _validate_request(body: WorkerTranscribeRequest) -> None:
     seen: set[str] = set()
     for chunk in body.chunks:
         if chunk.id in seen:
-            raise WorkerRequestError(f"duplicate chunk id: {chunk.id}")
+            raise WorkerHttpError(f"duplicate chunk id: {chunk.id}")
         seen.add(chunk.id)
         if chunk.start < previous_end - 0.001:
-            raise WorkerRequestError("chunks must be ordered and non-overlapping")
+            raise WorkerHttpError("chunks must be ordered and non-overlapping")
         previous_end = chunk.end
         _check_chunk(chunk)
 
@@ -106,61 +148,43 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
         raise ValueError("internal_token must not be empty")
 
     state = FakeWorkerState()
-    app = FastAPI(title="ASR fake worker", version=WORKER_VERSION)
+    app = FastAPI(
+        title="ASR fake worker",
+        version=WORKER_VERSION,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.fake_worker = state
 
     def require_token(request: Request) -> None:
-        header = request.headers.get("authorization", "")
-        scheme, _, value = header.partition(" ")
-        if scheme.lower() != "bearer" or not hmac.compare_digest(
-            value.strip(), internal_token
+        token = parse_bearer_token(request.headers.get("authorization"))
+        if token is None or not hmac.compare_digest(
+            token.encode("utf-8"), internal_token.encode("utf-8")
         ):
-            raise WorkerRequestError("invalid or missing internal token", status_code=401)
+            raise WorkerHttpError("invalid or missing internal token", status_code=401)
 
-    @app.exception_handler(WorkerRequestError)
+    @app.exception_handler(WorkerHttpError)
     async def worker_error_handler(
-        _request: Request, exc: WorkerRequestError
+        _request: Request, exc: WorkerHttpError
     ) -> JSONResponse:
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={
-                "error": {
-                    "message": exc.message,
-                    "type": "worker_error",
-                    "code": "invalid_request" if exc.status_code < 500 else "worker_failure",
-                }
-            },
-        )
+        code = "invalid_request" if exc.status_code < 500 else "worker_failure"
+        return _worker_error_response(exc.status_code, exc.message, code=code)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
         _request: Request, _exc: RequestValidationError
     ) -> JSONResponse:
-        return JSONResponse(
-            status_code=422,
-            content={
-                "error": {
-                    "message": "invalid transcription request shape",
-                    "type": "worker_error",
-                    "code": "invalid_request",
-                }
-            },
+        return _worker_error_response(
+            422, "invalid transcription request shape", code="invalid_request"
         )
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(
         _request: Request, exc: StarletteHTTPException
     ) -> JSONResponse:
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={
-                "error": {
-                    "message": str(exc.detail),
-                    "type": "worker_error",
-                    "code": "not_found" if exc.status_code == 404 else "http_error",
-                }
-            },
-        )
+        code = http_error_code(exc.status_code)
+        return _worker_error_response(exc.status_code, str(exc.detail), code=code)
 
     @app.get("/health", response_model=WorkerHealth, dependencies=[Depends(require_token)])
     async def health() -> WorkerHealth:
@@ -192,7 +216,7 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
                 await asyncio.sleep(state.delay_seconds)
             if state.fail_next > 0:
                 state.fail_next -= 1
-                raise WorkerRequestError(
+                raise WorkerHttpError(
                     state.failure_message, status_code=state.failure_status
                 )
             state.request_count += 1
@@ -219,31 +243,19 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
     @app.post("/_control", dependencies=[Depends(require_token)])
     async def control(body: FakeWorkerControl) -> dict[str, Any]:
         async with state.lock:
-            if body.delay_seconds is not None:
-                state.delay_seconds = body.delay_seconds
-            if body.fail_next is not None:
-                state.fail_next = body.fail_next
-            if body.failure_status is not None:
-                state.failure_status = body.failure_status
-            if body.failure_message is not None:
-                state.failure_message = body.failure_message
-        return _state_snapshot(state)
+            state.apply(body)
+            return state.snapshot()
 
     @app.delete("/_control", dependencies=[Depends(require_token)])
     async def reset_control() -> dict[str, Any]:
         async with state.lock:
-            state.delay_seconds = 0.0
-            state.fail_next = 0
-            state.failure_status = 500
-            state.failure_message = "fake worker injected failure"
-            state.request_count = 0
-            state.last_request = None
-        return _state_snapshot(state)
+            state.reset()
+            return state.snapshot()
 
     @app.get("/_control", dependencies=[Depends(require_token)])
     async def read_control() -> dict[str, Any]:
         async with state.lock:
-            return _state_snapshot(state)
+            return state.snapshot()
 
     @app.get("/_control/last-request", dependencies=[Depends(require_token)])
     async def last_request() -> dict[str, Any]:
@@ -251,16 +263,6 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
             return {"last_request": state.last_request}
 
     return app
-
-
-def _state_snapshot(state: FakeWorkerState) -> dict[str, Any]:
-    return {
-        "delay_seconds": state.delay_seconds,
-        "fail_next": state.fail_next,
-        "failure_status": state.failure_status,
-        "failure_message": state.failure_message,
-        "request_count": state.request_count,
-    }
 
 
 def main() -> None:

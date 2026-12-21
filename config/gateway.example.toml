@@ -17,4 +17,4 @@ max_upload_bytes = 209715200
 request_timeout_seconds = 300
 
 [manifest]
-path = "models.example.toml"
+path = "models.toml"

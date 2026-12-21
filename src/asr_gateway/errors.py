@@ -9,6 +9,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from asr_contracts.http import http_error_code
+
 
 class ApiError(Exception):
     def __init__(
@@ -45,6 +47,18 @@ def error_envelope(
             "code": code,
         }
     }
+
+
+def internal_error_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content=error_envelope(
+            "Internal server error.",
+            error_type="server_error",
+            code="internal_error",
+            param=None,
+        ),
+    )
 
 
 def install_exception_handlers(app: FastAPI) -> None:
@@ -93,7 +107,7 @@ def install_exception_handlers(app: FastAPI) -> None:
         _request: Request, exc: StarletteHTTPException
     ) -> JSONResponse:
         detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
-        code = "not_found" if exc.status_code == 404 else "http_error"
+        code = http_error_code(exc.status_code)
         return JSONResponse(
             status_code=exc.status_code,
             content=error_envelope(
@@ -107,12 +121,4 @@ def install_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
-        return JSONResponse(
-            status_code=500,
-            content=error_envelope(
-                "Internal server error.",
-                error_type="server_error",
-                code="internal_error",
-                param=None,
-            ),
-        )
+        return internal_error_response()

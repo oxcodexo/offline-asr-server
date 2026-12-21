@@ -1,0 +1,36 @@
+"""Typed accessors for request-scoped gateway state."""
+
+from __future__ import annotations
+
+from typing import cast
+
+from fastapi import Request
+
+from asr_gateway.config import Settings
+from asr_gateway.manifest import ModelRegistry
+from asr_gateway.worker_client import WorkerClient
+
+
+def get_settings(request: Request) -> Settings:
+    return cast(Settings, request.app.state.settings)
+
+
+def get_registry(request: Request) -> ModelRegistry:
+    return cast(ModelRegistry, request.app.state.registry)
+
+
+def get_worker_client(request: Request) -> WorkerClient:
+    return cast(WorkerClient, request.app.state.worker_client)
+
+
+def get_request_id(request: Request) -> str:
+    return cast(str, request.state.request_id)
+
+
+def request_log_extra(request: Request, event: str) -> dict[str, object]:
+    return {
+        "event": event,
+        "request_id": get_request_id(request),
+        "method": request.method,
+        "path": request.url.path,
+    }

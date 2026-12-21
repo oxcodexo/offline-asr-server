@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import socket
 import subprocess
 import sys
 import time
@@ -9,17 +8,11 @@ from pathlib import Path
 
 import httpx
 
-from tests.support import API_KEY, write_gateway_files
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+from tests.support import API_KEY, free_port, write_gateway_files
 
 
 def test_gateway_process_starts_from_files_and_logs_json(tmp_path: Path, worker_url: str) -> None:
-    port = _free_port()
+    port = free_port()
     files = write_gateway_files(tmp_path, worker_url=worker_url, port=port)
     process = subprocess.Popen(
         [

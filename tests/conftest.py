@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import socket
 import threading
 import time
 from collections.abc import Iterator
@@ -16,20 +15,15 @@ from tests.support import (
     API_KEY,
     INTERNAL_TOKEN,
     GatewayFiles,
+    free_port,
     reset_fake_worker,
     write_gateway_files,
 )
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 @pytest.fixture(scope="session")
 def fake_worker_url() -> Iterator[str]:
-    port = _free_port()
+    port = free_port()
     app = create_fake_worker_app(INTERNAL_TOKEN)
     server = uvicorn.Server(
         uvicorn.Config(

@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import os
 import re
-import tomllib
 from pathlib import Path
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    AnyHttpUrl,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
+
+from asr_gateway.toml_io import TomlFileError, format_validation_errors, read_toml
 
 MODEL_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
@@ -25,29 +33,19 @@ class ModelEntry(BaseModel):
     path: Path | None = None
     worker_url: AnyHttpUrl | None = None
     aliases: list[str] = Field(default_factory=list)
+    # These are part of the forward manifest schema; ticket 02 consumes them.
     languages: list[str] = Field(default_factory=list)
     capabilities: dict[str, bool] = Field(default_factory=dict)
 
     @field_validator("id")
     @classmethod
     def validate_id(cls, value: str) -> str:
-        if not MODEL_ID_PATTERN.fullmatch(value):
-            raise ValueError(
-                "must start with a lowercase letter or digit and contain only "
-                "lowercase letters, digits, '.', '_' or '-'"
-            )
-        return value
+        return _validate_reference(value, label="model id")
 
     @field_validator("aliases")
     @classmethod
     def validate_aliases(cls, values: list[str]) -> list[str]:
-        for value in values:
-            if not MODEL_ID_PATTERN.fullmatch(value):
-                raise ValueError(
-                    f"alias {value!r} must start with a lowercase letter or digit and contain "
-                    "only lowercase letters, digits, '.', '_' or '-'"
-                )
-        return values
+        return [_validate_reference(value, label="alias") for value in values]
 
     @property
     def worker_base_url(self) -> str:
@@ -85,29 +83,28 @@ class ModelRegistry:
 
 def load_manifest(path: Path) -> Manifest:
     try:
-        raw_bytes = path.read_bytes()
-    except OSError as exc:
-        raise ManifestError(f"cannot read model manifest {path}: {exc}") from None
-    try:
-        raw = tomllib.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise ManifestError(f"cannot parse model manifest {path}: {exc}") from None
+        raw = read_toml(path, "model manifest")
+    except TomlFileError as exc:
+        raise ManifestError(str(exc)) from None
 
     try:
         manifest = Manifest.model_validate(raw)
     except ValidationError as exc:
-        raise ManifestError(f"invalid model manifest {path}: {_format_errors(exc)}") from None
+        raise ManifestError(
+            f"invalid model manifest {path}: {format_validation_errors(exc)}"
+        ) from None
 
     _validate_manifest(manifest)
     return manifest
 
 
-def _format_errors(exc: ValidationError) -> str:
-    parts: list[str] = []
-    for error in exc.errors(include_url=False, include_input=False):
-        location = ".".join(str(part) for part in error["loc"]) or "<root>"
-        parts.append(f"{location}: {error['msg']}")
-    return "; ".join(parts)
+def _validate_reference(value: str, *, label: str) -> str:
+    if not MODEL_ID_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"{label} {value!r} must start with a lowercase letter or digit and contain "
+            "only lowercase letters, digits, '.', '_' or '-'"
+        )
+    return value
 
 
 def _validate_manifest(manifest: Manifest) -> None:

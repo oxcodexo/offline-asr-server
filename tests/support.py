@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 import wave
 from dataclasses import dataclass
@@ -12,8 +13,13 @@ from typing import Any
 import httpx
 
 API_KEY = "sk-test-key"
-SECOND_API_KEY = "sk-other-key"
 INTERNAL_TOKEN = "test-internal-token"
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 @dataclass(frozen=True)
@@ -148,35 +154,39 @@ def fake_worker_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {INTERNAL_TOKEN}"}
 
 
-def reset_fake_worker(url: str) -> None:
-    response = httpx.delete(f"{url}/_control", headers=fake_worker_headers(), timeout=5.0)
+def _fake_worker_request(method: str, url: str, **kwargs: Any) -> Any:
+    response = httpx.request(
+        method,
+        url,
+        headers=fake_worker_headers(),
+        timeout=5.0,
+        **kwargs,
+    )
     response.raise_for_status()
+    return response.json()
+
+
+def reset_fake_worker(url: str) -> None:
+    _fake_worker_request("DELETE", f"{url}/_control")
 
 
 def control_fake_worker(url: str, **settings: object) -> None:
-    response = httpx.post(
-        f"{url}/_control",
-        json=settings,
-        headers=fake_worker_headers(),
-        timeout=5.0,
-    )
-    response.raise_for_status()
+    _fake_worker_request("POST", f"{url}/_control", json=settings)
 
 
 def fake_worker_last_request(url: str) -> dict[str, Any] | None:
-    response = httpx.get(
-        f"{url}/_control/last-request",
-        headers=fake_worker_headers(),
-        timeout=5.0,
+    payload: dict[str, Any] = _fake_worker_request(
+        "GET", f"{url}/_control/last-request"
     )
-    response.raise_for_status()
-    payload: dict[str, Any] = response.json()
     last_request: dict[str, Any] | None = payload["last_request"]
     return last_request
 
 
 def fake_worker_state(url: str) -> dict[str, Any]:
-    response = httpx.get(f"{url}/_control", headers=fake_worker_headers(), timeout=5.0)
-    response.raise_for_status()
-    payload: dict[str, Any] = response.json()
+    payload: dict[str, Any] = _fake_worker_request("GET", f"{url}/_control")
     return payload
+
+
+def assert_no_files(directory: Path) -> None:
+    files = [path for path in directory.rglob("*") if path.is_file()]
+    assert not files, f"staging files were not cleaned up: {files}"
