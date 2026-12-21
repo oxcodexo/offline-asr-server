@@ -5,6 +5,10 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 state/
+config/gateway.toml
+config/models.toml
+config/secrets.toml
+config/state/
 dist/
 build/
 *.egg-info/
