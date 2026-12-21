@@ -1,0 +1,20 @@
+# Copy this file to gateway.toml and adjust paths and limits.
+#
+# Relative paths resolve against the directory containing this file.
+
+[server]
+host = "0.0.0.0"
+port = 8080
+
+[state]
+directory = "state"
+
+[limits]
+sync_max_duration_seconds = 120
+max_upload_bytes = 209715200
+
+[worker]
+request_timeout_seconds = 300
+
+[manifest]
+path = "models.example.toml"

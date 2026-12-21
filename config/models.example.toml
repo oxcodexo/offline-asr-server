@@ -1,0 +1,17 @@
+# Minimal model manifest example.
+#
+# The fake worker is useful for local development and the default test harness.
+# It ships disabled because enabled models require an existing snapshot directory.
+# To use it locally:
+#   1. mkdir -p /models/fake-echo
+#   2. set enabled = true below
+#   3. run: uv run asr-fake-worker --port 9001 --token <internal-token>
+
+[[models]]
+id = "fake-echo"
+enabled = false
+adapter = "fake"
+path = "/models/fake-echo"
+worker_url = "http://127.0.0.1:9001"
+languages = ["en"]
+capabilities = { segments = true }

@@ -1,0 +1,140 @@
+# Internal worker HTTP contract
+
+The gateway and model workers talk over a private HTTP contract. Workers are never published
+on host ports; they live on the private Compose network and require the internal token on every
+endpoint. All paths in requests refer to the shared state volume, which workers mount read-only.
+
+The contract is intentionally small: health, capabilities, and one transcription endpoint.
+
+## Authentication
+
+Every request must carry the internal token:
+
+```http
+Authorization: Bearer <internal-token>
+```
+
+Missing or invalid tokens return `401` with the worker error envelope.
+
+## Errors
+
+Worker errors use a normalized JSON envelope:
+
+```json
+{
+  "error": {
+    "message": "chunk-000 is not a valid WAV file",
+    "type": "worker_error",
+    "code": "invalid_request"
+  }
+}
+```
+
+Validation failures use `422`; infrastructure or runtime failures use `5xx`.
+
+## `GET /health`
+
+Readiness probe used by the supervisor. A healthy worker returns:
+
+```json
+{"status": "ok", "version": "0.1.0"}
+```
+
+## `GET /capabilities`
+
+Advertises the worker runtime and adapter abilities:
+
+```json
+{
+  "worker": "fake",
+  "version": "0.1.0",
+  "adapters": ["fake"],
+  "supports_segments": true,
+  "supports_language": true
+}
+```
+
+## `POST /transcribe`
+
+The gateway sends the model reference it already selected and an ordered chunk list. A
+synchronous transcription sends the full chunk list in one call; asynchronous jobs will send
+one chunk or a small configured batch per call in a later phase.
+
+Request:
+
+```json
+{
+  "request_id": "3f0c7d9e8a4b4f0f9f0f3d1b2c3a4e5f",
+  "model": {
+    "id": "fake-echo",
+    "path": "/models/fake-echo"
+  },
+  "chunks": [
+    {
+      "id": "chunk-000",
+      "path": "/var/lib/asr/requests/3f0c7d9e8a4b4f0f9f0f3d1b2c3a4e5f/normalized.wav",
+      "start": 0.0,
+      "end": 30.0
+    }
+  ],
+  "options": {
+    "language": "en",
+    "adapter_options": {}
+  }
+}
+```
+
+Fields:
+
+| Field | Meaning |
+| --- | --- |
+| `request_id` | Gateway request ID, echoed back for correlation. |
+| `model.id` | Public model ID selected by the gateway. |
+| `model.path` | Model snapshot directory already mounted read-only in the worker. |
+| `chunks[].id` | Stable chunk identifier; results are matched by this ID. |
+| `chunks[].path` | Path to a normalized 16 kHz mono WAV chunk on the shared state volume. |
+| `chunks[].start` / `end` | Chunk offsets in seconds within the source audio. |
+| `options.language` | Optional language hint. |
+| `options.adapter_options` | Namespaced adapter-specific options, passed through unchanged. |
+
+Response:
+
+```json
+{
+  "request_id": "3f0c7d9e8a4b4f0f9f0f3d1b2c3a4e5f",
+  "model_id": "fake-echo",
+  "language": "en",
+  "chunks": [
+    {
+      "id": "chunk-000",
+      "text": "normalized transcript text",
+      "language": "en"
+    }
+  ]
+}
+```
+
+Rules:
+
+- The response chunk order and IDs must match the request exactly.
+- `text` is the adapter-normalized transcript for that chunk. Empty text is allowed.
+- `language` is optional; the gateway falls back to the requested hint when absent.
+- Workers must not fabricate timestamps. Segment timestamps are derived by the gateway from
+  chunk offsets.
+
+## Fake worker
+
+The default test harness runs `asr_fake_worker`, which implements this contract without a GPU,
+network, or model weights. It validates the request shape and that every chunk is a 16 kHz mono
+WAV, then returns deterministic text for each chunk:
+
+```text
+fake worker transcribed chunk-000 from 0.00s to 1.00s
+```
+
+Test-only control endpoints (also token-protected) inject delays and failures:
+
+- `POST /_control` with `{"delay_seconds": 0.2, "fail_next": 1, "failure_status": 503, "failure_message": "..."}`
+- `DELETE /_control` resets the state.
+- `GET /_control` reads the current state.
+- `GET /_control/last-request` returns the last transcription request.

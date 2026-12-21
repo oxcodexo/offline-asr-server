@@ -1,0 +1,182 @@
+"""Shared test support: config files, generated audio, and fake-worker control."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+API_KEY = "sk-test-key"
+SECOND_API_KEY = "sk-other-key"
+INTERNAL_TOKEN = "test-internal-token"
+
+
+@dataclass(frozen=True)
+class GatewayFiles:
+    config: Path
+    secrets: Path
+    state: Path
+    manifest: Path
+    model_path: Path
+
+
+def write_gateway_files(
+    root: Path,
+    *,
+    worker_url: str,
+    sync_max_duration_seconds: float = 120.0,
+    max_upload_bytes: int = 200 * 1024 * 1024,
+    model_id: str = "fake-echo",
+    enabled: bool = True,
+    api_keys: list[tuple[str, str]] | None = None,
+    port: int = 8080,
+) -> GatewayFiles:
+    model_path = root / "models" / model_id
+    model_path.mkdir(parents=True, exist_ok=True)
+
+    manifest = root / "models.toml"
+    manifest.write_text(
+        "[[models]]\n"
+        f"id = {json.dumps(model_id)}\n"
+        f"enabled = {str(enabled).lower()}\n"
+        'adapter = "fake"\n'
+        f"path = {json.dumps(str(model_path))}\n"
+        f"worker_url = {json.dumps(worker_url)}\n"
+        'languages = ["en"]\n'
+        "capabilities = { segments = true }\n",
+        encoding="utf-8",
+    )
+
+    state = root / "state"
+    config = root / "gateway.toml"
+    config.write_text(
+        "[server]\n"
+        'host = "127.0.0.1"\n'
+        f"port = {port}\n"
+        "\n[state]\n"
+        f"directory = {json.dumps(str(state))}\n"
+        "\n[limits]\n"
+        f"sync_max_duration_seconds = {sync_max_duration_seconds!r}\n"
+        f"max_upload_bytes = {max_upload_bytes}\n"
+        "\n[worker]\n"
+        "request_timeout_seconds = 30.0\n"
+        "\n[manifest]\n"
+        f"path = {json.dumps(str(manifest))}\n",
+        encoding="utf-8",
+    )
+
+    if api_keys is None:
+        api_keys = [("tests", API_KEY)]
+    secrets = root / "secrets.toml"
+    key_lines = ",\n".join(
+        f"  {{ label = {json.dumps(label)}, key = {json.dumps(key)} }}"
+        for label, key in api_keys
+    )
+    secrets.write_text(
+        "[api]\n"
+        f"keys = [\n{key_lines}\n]\n"
+        "\n[worker]\n"
+        f"internal_token = {json.dumps(INTERNAL_TOKEN)}\n",
+        encoding="utf-8",
+    )
+
+    return GatewayFiles(
+        config=config,
+        secrets=secrets,
+        state=state,
+        manifest=manifest,
+        model_path=model_path,
+    )
+
+
+def write_wav(
+    path: Path,
+    *,
+    seconds: float = 1.0,
+    sample_rate: int = 44_100,
+    channels: int = 2,
+) -> Path:
+    frame_count = int(seconds * sample_rate)
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(channels)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(b"\x00\x00" * frame_count * channels)
+    return path
+
+
+def generate_audio(path: Path, *, seconds: float = 1.0, audio_format: str = "wav") -> Path:
+    if audio_format == "wav":
+        return write_wav(path, seconds=seconds)
+    source = path.with_suffix(".source.wav")
+    write_wav(source, seconds=seconds)
+    codecs = {
+        "mp3": "libmp3lame",
+        "m4a": "aac",
+        "ogg": "libopus",
+        "opus": "libopus",
+        "webm": "libopus",
+        "flac": "flac",
+    }
+    codec = codecs[audio_format]
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(source),
+            "-c:a",
+            codec,
+            str(path),
+        ],
+        check=True,
+    )
+    source.unlink(missing_ok=True)
+    return path
+
+
+def fake_worker_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {INTERNAL_TOKEN}"}
+
+
+def reset_fake_worker(url: str) -> None:
+    response = httpx.delete(f"{url}/_control", headers=fake_worker_headers(), timeout=5.0)
+    response.raise_for_status()
+
+
+def control_fake_worker(url: str, **settings: object) -> None:
+    response = httpx.post(
+        f"{url}/_control",
+        json=settings,
+        headers=fake_worker_headers(),
+        timeout=5.0,
+    )
+    response.raise_for_status()
+
+
+def fake_worker_last_request(url: str) -> dict[str, Any] | None:
+    response = httpx.get(
+        f"{url}/_control/last-request",
+        headers=fake_worker_headers(),
+        timeout=5.0,
+    )
+    response.raise_for_status()
+    payload: dict[str, Any] = response.json()
+    last_request: dict[str, Any] | None = payload["last_request"]
+    return last_request
+
+
+def fake_worker_state(url: str) -> dict[str, Any]:
+    response = httpx.get(f"{url}/_control", headers=fake_worker_headers(), timeout=5.0)
+    response.raise_for_status()
+    payload: dict[str, Any] = response.json()
+    return payload
