@@ -11,6 +11,11 @@ from asr_gateway.manifest import ModelRegistry
 from asr_gateway.rate_limit import RateLimiter
 from asr_gateway.vad import VoiceActivityDetector
 from asr_gateway.worker_client import WorkerClient
+from asr_gateway.worker_router import WorkerRouter
+
+
+def get_worker_router(request: Request) -> WorkerRouter:
+    return cast(WorkerRouter, request.app.state.worker_router)
 
 
 def get_settings(request: Request) -> Settings:

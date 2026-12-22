@@ -52,3 +52,18 @@ Hugging Face snapshots using pinned `qwen-asr==0.0.6` and `transformers==4.57.6`
 the image from `docker/worker-qwen-hf.Dockerfile`; see `docs/worker-qwen-hf.md` for
 configuration, adapter options, snapshot validation, error handling, and the documented
 real-GPU offline acceptance check using `scripts/check_worker_qwen_hf.py`.
+
+## Supervisor and Docker Compose
+
+`compose.yaml` starts only the public gateway and the private supervisor; the supervisor
+creates, health-checks, recreates, and idle-unloads one Docker container per enabled model from
+pinned runtime images on the private `asr_internal` network. Only the gateway publishes ports
+(`8080` public, `127.0.0.1:9090` ops) and the supervisor is the only service with Docker socket
+access. Copy `config/gateway.example.toml`, `config/supervisor.example.toml`,
+`config/models.example.toml`, and `config/secrets.example.toml` to non-example files, prepare the
+host `/models` and `/var/lib/asr` directories, build the desired worker image with the tag in
+`config/supervisor.toml`, then run `docker compose up -d --build`.
+
+See `docs/supervisor.md` for lifecycle settings, API and readiness behavior, structured logging,
+and the Docker-host verification script `scripts/verify_docker_stack.py` that demonstrates
+request-triggered worker creation, health, transcription, and idle removal.

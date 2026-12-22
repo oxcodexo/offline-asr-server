@@ -34,6 +34,12 @@ from asr_gateway.request_context import (
     get_settings,
     get_vad_detector,
     get_worker_client,
+    get_worker_router,
+)
+from asr_gateway.supervisor_client import (
+    SupervisorClient,
+    SupervisorUnavailable,
+    WorkerStartupFailed,
 )
 from asr_gateway.vad import SileroVoiceActivityDetector, VoiceActivityDetector
 from asr_gateway.validation import (
@@ -42,6 +48,7 @@ from asr_gateway.validation import (
     validate_requested_capabilities,
 )
 from asr_gateway.worker_client import WorkerClient, WorkerError
+from asr_gateway.worker_router import StaticWorkerRouter, SupervisorWorkerRouter
 
 logger = logging.getLogger("asr_gateway.http")
 
@@ -71,6 +78,19 @@ def create_app_from_settings(
         internal_token=settings.internal_token,
         request_timeout_seconds=settings.gateway.worker.request_timeout_seconds,
     )
+    supervisor_url = settings.gateway.supervisor.url
+    if supervisor_url is not None:
+        supervisor_client = SupervisorClient(
+            supervisor_url,
+            internal_token=settings.internal_token,
+            request_timeout_seconds=settings.gateway.supervisor.request_timeout_seconds,
+            health_timeout_seconds=settings.gateway.supervisor.health_timeout_seconds,
+        )
+        app.state.supervisor_client = supervisor_client
+        app.state.worker_router = SupervisorWorkerRouter(supervisor_client)
+    else:
+        app.state.supervisor_client = None
+        app.state.worker_router = StaticWorkerRouter()
     app.state.vad_detector = (
         vad_detector
         if vad_detector is not None
@@ -232,16 +252,58 @@ def create_app_from_settings(
                         adapter_options=adapter_options_value,
                     ),
                 )
+                router = get_worker_router(request)
+                request_id = get_request_id(request)
+                try:
+                    route = await router.acquire(resolved_model, request_id)
+                    request.state.worker_id = route.worker_id
+                except WorkerStartupFailed as exc:
+                    logger.warning(
+                        "worker.acquire_failed",
+                        extra={
+                            "event": "worker.acquire_failed",
+                            "request_id": request_id,
+                            "model_id": resolved_model.id,
+                            "error_code": exc.code,
+                            "error": exc.message,
+                        },
+                    )
+                    raise ApiError(
+                        503,
+                        f"The transcription worker for model {resolved_model.id!r} "
+                        f"could not be started: {exc.message}",
+                        error_type="server_error",
+                        code=exc.code,
+                        headers={"Retry-After": str(exc.retry_after)},
+                    ) from None
+                except SupervisorUnavailable as exc:
+                    logger.warning(
+                        "worker.acquire_failed",
+                        extra={
+                            "event": "worker.acquire_failed",
+                            "request_id": request_id,
+                            "model_id": resolved_model.id,
+                            "error_code": "worker_unavailable",
+                            "error": str(exc),
+                        },
+                    )
+                    raise ApiError(
+                        503,
+                        "The worker control plane is unavailable. Retry the request.",
+                        error_type="server_error",
+                        code="worker_unavailable",
+                        headers={"Retry-After": "5"},
+                    ) from None
                 try:
                     result = await get_worker_client(request).transcribe(
-                        resolved_model, worker_request
+                        resolved_model, worker_request, base_url=route.address
                     )
                 except WorkerError as exc:
                     logger.warning(
                         "worker.transcription_failed",
                         extra={
                             "event": "worker.transcription_failed",
-                            "request_id": get_request_id(request),
+                            "request_id": request_id,
                             "model_id": resolved_model.id,
                             "status_code": exc.status_code,
                         },
@@ -253,6 +315,8 @@ def create_app_from_settings(
                         code="worker_unavailable",
                         headers={"Retry-After": "5"},
                     ) from None
+                finally:
+                    await router.release(resolved_model, route, request_id)
 
                 language_value = (
                     result.language

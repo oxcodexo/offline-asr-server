@@ -1,0 +1,87 @@
+name: stt-server
+
+services:
+  supervisor:
+    build:
+      context: .
+      dockerfile: docker/supervisor.Dockerfile
+    image: asr-supervisor:0.1.0
+    restart: unless-stopped
+    command:
+      - asr-supervisor
+      - --config
+      - /etc/asr/supervisor.toml
+      - --secrets
+      - /run/secrets/asr-secrets.toml
+    volumes:
+      - ./config/supervisor.toml:/etc/asr/supervisor.toml:ro
+      - ./config/models.toml:/etc/asr/models.toml:ro
+      - ./config/secrets.toml:/run/secrets/asr-secrets.toml:ro
+      # The supervisor is the only service with Docker Engine access.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Host paths must match the paths used in the manifest and passed to
+      # workers, because the supervisor bind-mounts these same host paths into
+      # dynamically created worker containers.
+      - /var/lib/asr:/var/lib/asr:ro
+      - /models:/models:ro
+    networks:
+      - asr_internal
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9100/healthz', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+  gateway:
+    build:
+      context: .
+      dockerfile: docker/gateway.Dockerfile
+    image: asr-gateway:0.1.0
+    restart: unless-stopped
+    command:
+      - asr-gateway
+      - --config
+      - /etc/asr/gateway.toml
+      - --secrets
+      - /run/secrets/asr-secrets.toml
+      - --ops-host
+      - 0.0.0.0
+      - --ops-port
+      - "9090"
+    depends_on:
+      supervisor:
+        condition: service_healthy
+    ports:
+      # Public OpenAI-compatible API.
+      - "8080:8080"
+      # Ops probes stay bound to host localhost only.
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./config/gateway.toml:/etc/asr/gateway.toml:ro
+      - ./config/models.toml:/etc/asr/models.toml:ro
+      - ./config/secrets.toml:/run/secrets/asr-secrets.toml:ro
+      # Shared state: read-write in the gateway, read-only in workers.
+      - /var/lib/asr:/var/lib/asr
+      - /models:/models:ro
+    networks:
+      - asr_internal
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9090/readyz', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+
+networks:
+  asr_internal:
+    name: asr_internal
+    internal: true

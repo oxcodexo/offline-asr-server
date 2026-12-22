@@ -25,6 +25,7 @@ dev = [
 asr-gateway = "asr_gateway.main:main"
 asr-fake-worker = "asr_fake_worker:main"
 asr-worker-qwen-hf = "asr_worker_qwen_hf.main:main"
+asr-supervisor = "asr_supervisor.main:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -35,6 +36,8 @@ packages = [
     "src/asr_gateway",
     "src/asr_contracts",
     "src/asr_fake_worker",
+    "src/asr_logging",
+    "src/asr_supervisor",
     "src/asr_worker_qwen_hf",
 ]
 

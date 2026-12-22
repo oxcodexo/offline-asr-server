@@ -25,7 +25,7 @@ The image is defined in `docker/worker-qwen-hf.Dockerfile`:
 Build from the repository root:
 
 ```sh
-docker build -f docker/worker-qwen-hf.Dockerfile -t asr-worker-qwen-hf:local .
+docker build -f docker/worker-qwen-hf.Dockerfile -t asr/worker-qwen-hf:0.1.0 .
 ```
 
 ## Configuration

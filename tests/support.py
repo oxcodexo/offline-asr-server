@@ -73,6 +73,7 @@ def write_gateway_files(
     enabled: bool = True,
     api_keys: list[tuple[str, str]] | None = None,
     port: int = 8080,
+    ops_port: int | None = None,
     chunk_max_seconds: float = 30.0,
 ) -> GatewayFiles:
     model_path = root / "models" / model_id
@@ -97,10 +98,18 @@ def write_gateway_files(
 
     state = root / "state"
     config = root / "gateway.toml"
+    ops_section = ""
+    if ops_port is not None:
+        ops_section = (
+            "\n[ops]\n"
+            'host = "127.0.0.1"\n'
+            f"port = {ops_port}\n"
+        )
     config.write_text(
         "[server]\n"
         'host = "127.0.0.1"\n'
         f"port = {port}\n"
+        f"{ops_section}"
         "\n[state]\n"
         f"directory = {json.dumps(str(state))}\n"
         "\n[limits]\n"

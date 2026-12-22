@@ -6,8 +6,15 @@
 host = "0.0.0.0"
 port = 8080
 
+# Operations probes (/healthz liveness, /readyz readiness) are served only on
+# this listener. In Docker Compose the process listens on 0.0.0.0 inside the
+# container, while the host port mapping binds only 127.0.0.1:9090.
+[ops]
+host = "127.0.0.1"
+port = 9090
+
 [state]
-directory = "state"
+directory = "/var/lib/asr"
 
 [limits]
 sync_max_duration_seconds = 120
@@ -15,6 +22,15 @@ max_upload_bytes = 209715200
 
 [worker]
 request_timeout_seconds = 300
+
+# Private supervisor control plane. The supervisor starts/reuses workers and
+# returns the internal worker address the gateway routes to. Remove this table
+# only for local development with legacy static model.worker_url routing.
+[supervisor]
+base_url = "http://supervisor:9100"
+# Must exceed the supervisor worker startup timeout (default 300 s).
+request_timeout_seconds = 310
+health_timeout_seconds = 2
 
 # CPU Silero VAD settings. Defaults match the bundled Silero VAD v6.3 model.
 # model_path defaults to the bundled MIT-licensed ONNX model; override only to

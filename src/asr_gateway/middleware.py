@@ -49,6 +49,7 @@ def install_request_context_middleware(app: FastAPI) -> None:
                 "duration_ms": duration_ms,
                 "api_key_label": getattr(request.state, "api_key_label", None),
                 "model_id": getattr(request.state, "model_id", None),
+                "worker_id": getattr(request.state, "worker_id", None),
             }
         )
         logger.info("request.completed", extra=log_extra)

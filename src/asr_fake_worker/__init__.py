@@ -58,6 +58,8 @@ class FakeWorkerControl(BaseModel):
     failure_message: str | None = None
     empty_text: bool | None = None
     empty_text_indices: list[int] | None = None
+    health_failing: bool | None = None
+    health_fail_count: int | None = Field(default=None, ge=0)
 
 
 @dataclass
@@ -68,6 +70,8 @@ class FakeWorkerState:
     failure_message: str = DEFAULT_FAILURE_MESSAGE
     empty_text: bool = False
     empty_text_indices: list[int] = field(default_factory=list)
+    health_failing: bool = False
+    health_fail_count: int = 0
     request_count: int = 0
     last_request: dict[str, Any] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -79,6 +83,8 @@ class FakeWorkerState:
         self.failure_message = DEFAULT_FAILURE_MESSAGE
         self.empty_text = False
         self.empty_text_indices = []
+        self.health_failing = False
+        self.health_fail_count = 0
         self.request_count = 0
         self.last_request = None
 
@@ -95,6 +101,10 @@ class FakeWorkerState:
             self.empty_text = control.empty_text
         if control.empty_text_indices is not None:
             self.empty_text_indices = list(control.empty_text_indices)
+        if control.health_failing is not None:
+            self.health_failing = control.health_failing
+        if control.health_fail_count is not None:
+            self.health_fail_count = control.health_fail_count
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -104,6 +114,8 @@ class FakeWorkerState:
             "failure_message": self.failure_message,
             "empty_text": self.empty_text,
             "empty_text_indices": list(self.empty_text_indices),
+            "health_failing": self.health_failing,
+            "health_fail_count": self.health_fail_count,
             "request_count": self.request_count,
         }
 
@@ -206,6 +218,13 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
 
     @app.get("/health", response_model=WorkerHealth, dependencies=[Depends(require_token)])
     async def health() -> WorkerHealth:
+        async with state.lock:
+            failing = state.health_failing
+            if state.health_fail_count > 0:
+                state.health_fail_count -= 1
+                failing = True
+        if failing:
+            raise WorkerHttpError("fake worker is unhealthy", status_code=503)
         return WorkerHealth(status="ok", version=WORKER_VERSION)
 
     @app.get(

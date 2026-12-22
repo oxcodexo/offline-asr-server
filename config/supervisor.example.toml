@@ -1,0 +1,48 @@
+# Copy this file to supervisor.toml and adjust paths for your host.
+#
+# The supervisor is the private control plane. It is the only service that
+# talks to the Docker Engine socket and creates one worker container per
+# enabled model. Paths and model snapshot directories must resolve identically
+# on the host and inside the supervisor/worker containers because worker
+# containers bind-mount the same absolute paths.
+
+[server]
+host = "0.0.0.0"
+port = 9100
+
+[manifest]
+path = "/etc/asr/models.toml"
+
+[state]
+directory = "/var/lib/asr"
+
+[docker]
+# Unix socket mounted read-only into the supervisor container only.
+socket_path = "/var/run/docker.sock"
+# Workers attach only to this private Docker network and publish no host ports.
+network = "asr_internal"
+# Ownership prefix; managed containers are labelled asr.stack = "stt-server".
+stack_id = "stt-server"
+worker_port = 9002
+worker_host = "0.0.0.0"
+# Worker startup readiness polls /health until this timeout (default 300 s).
+startup_timeout_seconds = 300
+health_poll_interval_seconds = 0.5
+health_check_interval_seconds = 10
+health_failures_before_recreate = 3
+# Lazy models unload after the manifest idle_ttl_seconds (default 900 s).
+idle_check_interval_seconds = 5
+stop_timeout_seconds = 10
+lease_ttl_seconds = 900
+request_timeout_seconds = 5
+
+# Adapter -> pinned runtime image allowlist. Only these images may be used to
+# create managed worker containers. Both adapter keys and image tags are
+# validated at startup; :latest and untagged images are rejected.
+[docker.images]
+fake = "asr/worker-fake:0.1.0"
+fihria = "asr/worker-qwen-hf:0.1.0"
+moulsot = "asr/worker-qwen-hf:0.1.0"
+voxtral-vllm = "asr/worker-vllm:0.35.0"
+voxtral-realtime = "asr/worker-transformers5:0.1.0"
+hf-generic = "asr/worker-transformers5:0.1.0"

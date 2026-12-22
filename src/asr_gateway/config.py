@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Self
 
 from pydantic import (
+    AnyHttpUrl,
     BaseModel,
     ConfigDict,
     Field,
@@ -46,6 +47,27 @@ class ServerSettings(BaseModel):
 
     host: str = Field(default="0.0.0.0", min_length=1)
     port: int = Field(default=8080, ge=1, le=65535)
+
+
+class OpsSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host: str = Field(default="127.0.0.1", min_length=1)
+    port: int = Field(default=9090, ge=1, le=65535)
+
+
+class SupervisorClientSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_url: AnyHttpUrl | None = None
+    request_timeout_seconds: float = Field(default=310.0, gt=0)
+    health_timeout_seconds: float = Field(default=2.0, gt=0)
+
+    @property
+    def url(self) -> str | None:
+        if self.base_url is None:
+            return None
+        return str(self.base_url).rstrip("/")
 
 
 class StateSettings(BaseModel):
@@ -95,9 +117,11 @@ class GatewaySettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     server: ServerSettings = Field(default_factory=ServerSettings)
+    ops: OpsSettings = Field(default_factory=OpsSettings)
     state: StateSettings
     limits: LimitSettings = Field(default_factory=LimitSettings)
     worker: WorkerSettings = Field(default_factory=WorkerSettings)
+    supervisor: SupervisorClientSettings = Field(default_factory=SupervisorClientSettings)
     vad: VadSettings = Field(default_factory=VadSettings)
     manifest: ManifestSettings
 

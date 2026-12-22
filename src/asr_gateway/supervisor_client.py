@@ -1,0 +1,233 @@
+"""HTTP client for the supervisor's private internal API."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from pydantic import ValidationError
+
+from asr_contracts.supervisor import EnsureWorkerResponse, SupervisorReadiness
+
+
+class SupervisorUnavailable(Exception):
+    """The supervisor could not be reached or returned an invalid response."""
+
+
+class WorkerStartupFailed(Exception):
+    """The supervisor could not start a worker for the requested model."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "worker_startup_failed",
+        retry_after: int = 5,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True)
+class WorkerRoute:
+    model_id: str
+    address: str
+    worker_id: str
+    container_id: str | None
+    lease_id: str | None
+
+
+@dataclass(frozen=True)
+class ControlPlaneHealth:
+    ready: bool
+    detail: str
+
+
+class SupervisorClient:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        internal_token: str,
+        request_timeout_seconds: float = 310.0,
+        health_timeout_seconds: float = 2.0,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._internal_token = internal_token
+        self._request_timeout_seconds = request_timeout_seconds
+        self._health_timeout_seconds = health_timeout_seconds
+
+    def _headers(self, request_id: str | None) -> dict[str, str]:
+        headers = {"Authorization": f"Bearer {self._internal_token}"}
+        if request_id:
+            headers["X-Request-ID"] = request_id
+        return headers
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        request_id: str | None,
+        timeout: float,
+        json_body: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._base_url,
+                headers=self._headers(request_id),
+                timeout=httpx.Timeout(timeout, connect=min(timeout, 5.0)),
+                trust_env=False,
+            ) as client:
+                return await client.request(method, path, json=json_body)
+        except httpx.HTTPError as exc:
+            raise SupervisorUnavailable(
+                f"supervisor request failed: {exc.__class__.__name__}"
+            ) from exc
+
+    async def ensure_worker(self, model_id: str, request_id: str) -> WorkerRoute:
+        path = f"/v1/workers/{quote(model_id, safe='')}/ensure"
+        response = await self._request(
+            "POST",
+            path,
+            request_id=request_id,
+            timeout=self._request_timeout_seconds,
+            json_body={"request_id": request_id},
+        )
+        if response.status_code == 200:
+            try:
+                payload = EnsureWorkerResponse.model_validate(response.json())
+            except (ValueError, ValidationError) as exc:
+                raise SupervisorUnavailable(
+                    "supervisor returned an invalid ensure response"
+                ) from exc
+            if payload.model_id != model_id:
+                raise SupervisorUnavailable(
+                    "supervisor ensure response model_id did not match the request"
+                )
+            return WorkerRoute(
+                model_id=payload.model_id,
+                address=payload.address,
+                worker_id=payload.worker_id,
+                container_id=payload.container_id,
+                lease_id=payload.lease_id,
+            )
+        message = _error_message(response)
+        code = _error_code(response) or "worker_startup_failed"
+        if response.status_code == 503:
+            raise WorkerStartupFailed(
+                message or f"supervisor could not start a worker for model {model_id!r}",
+                code=code,
+                retry_after=_retry_after(response),
+            )
+        if response.status_code in (401, 403):
+            raise SupervisorUnavailable("supervisor rejected the gateway internal token")
+        if response.status_code == 404:
+            raise WorkerStartupFailed(
+                message or f"model {model_id!r} is not configured in the supervisor",
+                code="model_not_found",
+                retry_after=5,
+            )
+        if response.status_code >= 500:
+            raise WorkerStartupFailed(
+                message or "supervisor failed to ensure the worker",
+                code=code,
+                retry_after=_retry_after(response),
+            )
+        raise SupervisorUnavailable(
+            message or f"supervisor rejected ensure request with HTTP {response.status_code}"
+        )
+
+    async def release_worker(
+        self, model_id: str, lease_id: str, request_id: str | None = None
+    ) -> None:
+        path = f"/v1/workers/{quote(model_id, safe='')}/release"
+        response = await self._request(
+            "POST",
+            path,
+            request_id=request_id,
+            timeout=min(self._request_timeout_seconds, 10.0),
+            json_body={"lease_id": lease_id},
+        )
+        if response.status_code != 200:
+            raise SupervisorUnavailable(
+                f"supervisor release failed with HTTP {response.status_code}"
+            )
+
+    async def readiness(self) -> ControlPlaneHealth:
+        try:
+            response = await self._request(
+                "GET",
+                "/readyz",
+                request_id=None,
+                timeout=self._health_timeout_seconds,
+            )
+        except SupervisorUnavailable as exc:
+            return ControlPlaneHealth(ready=False, detail=str(exc))
+        if response.status_code == 200:
+            return ControlPlaneHealth(ready=True, detail="ok")
+        try:
+            payload = SupervisorReadiness.model_validate(response.json())
+        except (ValueError, ValidationError):
+            return ControlPlaneHealth(
+                ready=False, detail=f"supervisor returned HTTP {response.status_code}"
+            )
+        if payload.unhealthy_models:
+            return ControlPlaneHealth(
+                ready=False,
+                detail="unhealthy models: " + ", ".join(payload.unhealthy_models),
+            )
+        return ControlPlaneHealth(ready=False, detail="supervisor is degraded")
+
+
+def _error_message(response: httpx.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        message = error.get("message")
+        if isinstance(message, str) and message:
+            return message
+    return None
+
+
+def _error_code(response: httpx.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        if isinstance(code, str) and code:
+            return code
+    return None
+
+
+def _retry_after(response: httpx.Response) -> int:
+    raw = response.headers.get("retry-after")
+    if raw is not None:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return 5
+
+
+__all__ = [
+    "ControlPlaneHealth",
+    "SupervisorClient",
+    "SupervisorUnavailable",
+    "WorkerRoute",
+    "WorkerStartupFailed",
+]
