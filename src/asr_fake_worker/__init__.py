@@ -114,7 +114,9 @@ def _worker_error_response(
     envelope = WorkerErrorEnvelope(
         error=WorkerErrorDetail(message=message, type="worker_error", code=code)
     )
-    return JSONResponse(status_code=status_code, content=envelope.model_dump())
+    return JSONResponse(
+        status_code=status_code, content=envelope.model_dump(exclude_none=True)
+    )
 
 
 def _check_chunk(chunk: WorkerChunk) -> None:

@@ -24,13 +24,19 @@ dev = [
 [project.scripts]
 asr-gateway = "asr_gateway.main:main"
 asr-fake-worker = "asr_fake_worker:main"
+asr-worker-qwen-hf = "asr_worker_qwen_hf.main:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/asr_gateway", "src/asr_contracts", "src/asr_fake_worker"]
+packages = [
+    "src/asr_gateway",
+    "src/asr_contracts",
+    "src/asr_fake_worker",
+    "src/asr_worker_qwen_hf",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -43,7 +49,16 @@ files = ["src", "tests"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["onnxruntime", "onnxruntime.*"]
+module = [
+    "onnxruntime",
+    "onnxruntime.*",
+    "qwen_asr",
+    "qwen_asr.*",
+    "torch",
+    "torch.*",
+    "transformers",
+    "transformers.*",
+]
 ignore_missing_imports = true
 
 [tool.ruff]

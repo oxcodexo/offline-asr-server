@@ -25,12 +25,16 @@ Worker errors use a normalized JSON envelope:
   "error": {
     "message": "chunk-000 is not a valid WAV file",
     "type": "worker_error",
-    "code": "invalid_request"
+    "code": "invalid_request",
+    "retryable": false
   }
 }
 ```
 
 Validation failures use `422`; infrastructure or runtime failures use `5xx`.
+`retryable` indicates whether the gateway may retry the same request:
+deterministic request/input or inference errors are `false`, while runtime,
+cold-start, and infrastructure failures are `true`.
 
 ## `GET /health`
 
@@ -140,3 +144,12 @@ transcripts:
 - `DELETE /_control` resets the state.
 - `GET /_control` reads the current state.
 - `GET /_control/last-request` returns the last transcription request.
+
+## qwen-hf worker
+
+`asr_worker_qwen_hf` implements this contract for fihrIA-ASR 0.6B, fihrIA-ASR
+1.7B (`adapter = "fihria"`), and MoulSot v0.3 (`adapter = "moulsot"`) using
+the offline qwen-asr Transformers backend. See
+[`docs/worker-qwen-hf.md`](worker-qwen-hf.md) for the image build,
+configuration, snapshot validation, adapter options, error classification,
+and the real-GPU offline acceptance check.

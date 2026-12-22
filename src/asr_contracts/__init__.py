@@ -83,6 +83,7 @@ class WorkerErrorDetail(BaseModel):
     message: str
     type: str = "worker_error"
     code: str | None = None
+    retryable: bool | None = None
 
 
 class WorkerErrorEnvelope(BaseModel):

@@ -44,3 +44,11 @@ uv run asr-fake-worker --port 9001 --token <internal-token-from-secrets>
 See `config/` for example files and `docs/worker-contract.md` for the internal worker HTTP
 contract. Gateway logs are structured JSON on stdout; every response carries `X-Request-ID` and
 the same ID appears in request logs.
+
+## Qwen-HF GPU worker
+
+`worker-qwen-hf` serves fihrIA-ASR 0.6B, fihrIA-ASR 1.7B, and MoulSot v0.3 from read-only local
+Hugging Face snapshots using pinned `qwen-asr==0.0.6` and `transformers==4.57.6` offline. Build
+the image from `docker/worker-qwen-hf.Dockerfile`; see `docs/worker-qwen-hf.md` for
+configuration, adapter options, snapshot validation, error handling, and the documented
+real-GPU offline acceptance check using `scripts/check_worker_qwen_hf.py`.
