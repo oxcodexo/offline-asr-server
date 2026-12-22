@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import shutil
 import time
@@ -19,8 +20,10 @@ from asr_contracts import (
     WorkerTranscribeRequest,
 )
 from asr_gateway.auth import require_api_key
+from asr_gateway.chunking import build_chunks
 from asr_gateway.config import ApiPrincipal, Settings, load_settings
 from asr_gateway.errors import ApiError, install_exception_handlers
+from asr_gateway.formats import Segment, render_srt, render_vtt
 from asr_gateway.ingest import prepare_audio, safe_suffix, save_upload
 from asr_gateway.manifest import ModelRegistry
 from asr_gateway.middleware import install_request_context_middleware
@@ -29,8 +32,10 @@ from asr_gateway.request_context import (
     get_registry,
     get_request_id,
     get_settings,
+    get_vad_detector,
     get_worker_client,
 )
+from asr_gateway.vad import SileroVoiceActivityDetector, VoiceActivityDetector
 from asr_gateway.validation import (
     parse_adapter_options,
     validate_language_hint,
@@ -40,21 +45,39 @@ from asr_gateway.worker_client import WorkerClient, WorkerError
 
 logger = logging.getLogger("asr_gateway.http")
 
-SUPPORTED_RESPONSE_FORMATS = {"json", "text"}
+SUPPORTED_RESPONSE_FORMATS = {"json", "text", "verbose_json", "srt", "vtt"}
+SEGMENT_RESPONSE_FORMATS = {"verbose_json", "srt", "vtt"}
 
 
-def create_app(config_path: Path, secrets_path: Path) -> FastAPI:
+def create_app(
+    config_path: Path,
+    secrets_path: Path,
+    *,
+    vad_detector: VoiceActivityDetector | None = None,
+) -> FastAPI:
     settings = load_settings(config_path, secrets_path)
-    return create_app_from_settings(settings)
+    return create_app_from_settings(settings, vad_detector=vad_detector)
 
 
-def create_app_from_settings(settings: Settings) -> FastAPI:
+def create_app_from_settings(
+    settings: Settings,
+    *,
+    vad_detector: VoiceActivityDetector | None = None,
+) -> FastAPI:
     app = FastAPI(title="ASR Gateway", version="0.1.0")
     app.state.settings = settings
     app.state.registry = ModelRegistry(settings.manifest.models)
     app.state.worker_client = WorkerClient(
         internal_token=settings.internal_token,
         request_timeout_seconds=settings.gateway.worker.request_timeout_seconds,
+    )
+    app.state.vad_detector = (
+        vad_detector
+        if vad_detector is not None
+        else SileroVoiceActivityDetector(
+            settings.gateway.vad.model_path,
+            parameters=settings.gateway.vad.parameters(),
+        )
     )
     app.state.rate_limiter = RateLimiter()
     app.state.created_at = int(time.time())
@@ -135,7 +158,7 @@ def create_app_from_settings(settings: Settings) -> FastAPI:
             raise ApiError(
                 422,
                 f"Unsupported response_format {response_format!r}. "
-                "Supported formats: json, text.",
+                "Supported formats: json, text, verbose_json, srt, vtt.",
                 code="unsupported_response_format",
                 param="response_format",
             )
@@ -159,6 +182,7 @@ def create_app_from_settings(settings: Settings) -> FastAPI:
         work_directory = settings.state_directory / "requests" / uuid.uuid4().hex
         upload_path = work_directory / f"upload{safe_suffix(file.filename)}"
         normalized_path = work_directory / "normalized.wav"
+        chunks_directory = work_directory / "chunks"
 
         try:
             work_directory.mkdir(parents=True)
@@ -168,58 +192,127 @@ def create_app_from_settings(settings: Settings) -> FastAPI:
                 normalized_path,
                 sync_max_duration_seconds=limits.sync_max_duration_seconds,
             )
-            if resolved_model.path is None:
-                raise ApiError(
-                    500,
-                    "The selected model has no configured path.",
-                    error_type="server_error",
-                    code="model_misconfigured",
-                )
-            worker_request = WorkerTranscribeRequest(
-                request_id=get_request_id(request),
-                model=WorkerModel(
-                    id=resolved_model.id,
-                    path=str(resolved_model.path),
-                ),
-                chunks=[
-                    WorkerChunk(
-                        id="chunk-000",
-                        path=str(normalized_path),
-                        start=0.0,
-                        end=duration_seconds,
-                    )
-                ],
-                options=WorkerTranscribeOptions(
-                    language=language_hint,
-                    adapter_options=adapter_options_value,
-                ),
+            audio_chunks = await asyncio.to_thread(
+                build_chunks,
+                normalized_path,
+                chunks_directory,
+                get_vad_detector(request),
+                chunk_max_seconds=resolved_model.chunk_max_seconds,
             )
-            try:
-                result = await get_worker_client(request).transcribe(
-                    resolved_model, worker_request
-                )
-            except WorkerError as exc:
-                logger.warning(
-                    "worker.transcription_failed",
-                    extra={
-                        "event": "worker.transcription_failed",
-                        "request_id": get_request_id(request),
-                        "model_id": resolved_model.id,
-                        "status_code": exc.status_code,
-                    },
-                )
-                raise ApiError(
-                    503,
-                    "The transcription worker is unavailable. Retry the request.",
-                    error_type="server_error",
-                    code="worker_unavailable",
-                    headers={"Retry-After": "5"},
-                ) from None
+            if audio_chunks:
+                duration_seconds = max(duration_seconds, audio_chunks[-1].end)
 
-            text = " ".join(chunk.text.strip() for chunk in result.chunks).strip()
+            segments: list[Segment] = []
+            language_value = language_hint
+            if audio_chunks:
+                if resolved_model.path is None:
+                    raise ApiError(
+                        500,
+                        "The selected model has no configured path.",
+                        error_type="server_error",
+                        code="model_misconfigured",
+                    )
+                worker_request = WorkerTranscribeRequest(
+                    request_id=get_request_id(request),
+                    model=WorkerModel(
+                        id=resolved_model.id,
+                        path=str(resolved_model.path),
+                    ),
+                    chunks=[
+                        WorkerChunk(
+                            id=chunk.id,
+                            path=str(chunk.path),
+                            start=chunk.start,
+                            end=chunk.end,
+                        )
+                        for chunk in audio_chunks
+                    ],
+                    options=WorkerTranscribeOptions(
+                        language=language_hint,
+                        adapter_options=adapter_options_value,
+                    ),
+                )
+                try:
+                    result = await get_worker_client(request).transcribe(
+                        resolved_model, worker_request
+                    )
+                except WorkerError as exc:
+                    logger.warning(
+                        "worker.transcription_failed",
+                        extra={
+                            "event": "worker.transcription_failed",
+                            "request_id": get_request_id(request),
+                            "model_id": resolved_model.id,
+                            "status_code": exc.status_code,
+                        },
+                    )
+                    raise ApiError(
+                        503,
+                        "The transcription worker is unavailable. Retry the request.",
+                        error_type="server_error",
+                        code="worker_unavailable",
+                        headers={"Retry-After": "5"},
+                    ) from None
+
+                language_value = (
+                    result.language
+                    or next(
+                        (
+                            chunk_result.language
+                            for chunk_result in result.chunks
+                            if chunk_result.language
+                        ),
+                        None,
+                    )
+                    or language_hint
+                )
+                for audio_chunk, chunk_result in zip(
+                    audio_chunks, result.chunks, strict=True
+                ):
+                    segment_text = chunk_result.text.strip()
+                    if segment_text:
+                        segments.append(
+                            Segment(
+                                start=audio_chunk.start,
+                                end=audio_chunk.end,
+                                text=segment_text,
+                            )
+                        )
+
+            text = " ".join(segment.text for segment in segments)
+            requested_task = task.strip().lower() or "transcribe"
+            if audio_chunks and requested_format in SEGMENT_RESPONSE_FORMATS and not segments:
+                raise ApiError(
+                    422,
+                    "The transcription worker returned no usable segment text; "
+                    f"response_format {requested_format!r} requires segments.",
+                    code="segments_unavailable",
+                    param="response_format",
+                )
             if requested_format == "text":
                 return PlainTextResponse(text)
-            return JSONResponse({"text": text})
+            if requested_format == "json":
+                return JSONResponse({"text": text})
+            if requested_format == "verbose_json":
+                return JSONResponse(
+                    {
+                        "task": requested_task,
+                        "language": language_value,
+                        "duration": duration_seconds,
+                        "text": text,
+                        "segments": [
+                            {
+                                "start": segment.start,
+                                "end": segment.end,
+                                "text": segment.text,
+                            }
+                            for segment in segments
+                        ],
+                    }
+                )
+            if requested_format == "srt":
+                return PlainTextResponse(render_srt(segments))
+            return PlainTextResponse(render_vtt(segments))
         finally:
             try:
                 await file.close()

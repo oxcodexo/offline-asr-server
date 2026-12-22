@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from asr_gateway import create_app
 from tests.support import (
     GatewayFiles,
+    WholeAudioSpeechDetector,
     assert_no_files,
     fake_worker_last_request,
     fake_worker_state,
@@ -58,7 +59,16 @@ def make_client(
     write_model_manifest(
         files, worker_url=worker_url, languages=languages, capabilities=capabilities
     )
-    return TestClient(create_app(files.config, files.secrets)), files
+    return (
+        TestClient(
+            create_app(
+                files.config,
+                files.secrets,
+                vad_detector=WholeAudioSpeechDetector(),
+            )
+        ),
+        files,
+    )
 
 
 def post_transcription(

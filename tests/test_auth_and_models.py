@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from asr_gateway import create_app
 from tests.support import (
     API_KEY,
+    WholeAudioSpeechDetector,
     fake_worker_last_request,
     fake_worker_state,
     generate_audio,
@@ -141,7 +142,11 @@ def test_alias_routes_to_the_canonical_model_id(
         "capabilities = { segments = true }\n",
         encoding="utf-8",
     )
-    app = create_app(files.config, files.secrets)
+    app = create_app(
+        files.config,
+        files.secrets,
+        vad_detector=WholeAudioSpeechDetector(),
+    )
     audio = generate_audio(tmp_path / "clip.wav", seconds=0.5)
 
     with TestClient(app) as test_client:

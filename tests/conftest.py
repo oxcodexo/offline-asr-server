@@ -15,6 +15,7 @@ from tests.support import (
     API_KEY,
     INTERNAL_TOKEN,
     GatewayFiles,
+    WholeAudioSpeechDetector,
     free_port,
     reset_fake_worker,
     write_gateway_files,
@@ -64,7 +65,11 @@ def gateway_files(tmp_path: Path, worker_url: str) -> GatewayFiles:
 
 @pytest.fixture()
 def client(gateway_files: GatewayFiles) -> Iterator[TestClient]:
-    app = create_app(gateway_files.config, gateway_files.secrets)
+    app = create_app(
+        gateway_files.config,
+        gateway_files.secrets,
+        vad_detector=WholeAudioSpeechDetector(),
+    )
     with TestClient(app) as test_client:
         yield test_client
 

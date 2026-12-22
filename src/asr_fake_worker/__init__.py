@@ -56,6 +56,8 @@ class FakeWorkerControl(BaseModel):
     fail_next: int | None = Field(default=None, ge=0)
     failure_status: int | None = Field(default=None, ge=400, le=599)
     failure_message: str | None = None
+    empty_text: bool | None = None
+    empty_text_indices: list[int] | None = None
 
 
 @dataclass
@@ -64,6 +66,8 @@ class FakeWorkerState:
     fail_next: int = 0
     failure_status: int = DEFAULT_FAILURE_STATUS
     failure_message: str = DEFAULT_FAILURE_MESSAGE
+    empty_text: bool = False
+    empty_text_indices: list[int] = field(default_factory=list)
     request_count: int = 0
     last_request: dict[str, Any] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -73,6 +77,8 @@ class FakeWorkerState:
         self.fail_next = 0
         self.failure_status = DEFAULT_FAILURE_STATUS
         self.failure_message = DEFAULT_FAILURE_MESSAGE
+        self.empty_text = False
+        self.empty_text_indices = []
         self.request_count = 0
         self.last_request = None
 
@@ -85,6 +91,10 @@ class FakeWorkerState:
             self.failure_status = control.failure_status
         if control.failure_message is not None:
             self.failure_message = control.failure_message
+        if control.empty_text is not None:
+            self.empty_text = control.empty_text
+        if control.empty_text_indices is not None:
+            self.empty_text_indices = list(control.empty_text_indices)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -92,6 +102,8 @@ class FakeWorkerState:
             "fail_next": self.fail_next,
             "failure_status": self.failure_status,
             "failure_message": self.failure_message,
+            "empty_text": self.empty_text,
+            "empty_text_indices": list(self.empty_text_indices),
             "request_count": self.request_count,
         }
 
@@ -124,9 +136,10 @@ def _check_chunk(chunk: WorkerChunk) -> None:
             duration = wav.getnframes() / wav.getframerate()
     except (wave.Error, EOFError) as exc:
         raise WorkerHttpError(f"chunk {chunk.id} is not a valid WAV file") from exc
-    if chunk.end > duration + 0.05:
+    if abs(duration - (chunk.end - chunk.start)) > 0.05:
         raise WorkerHttpError(
-            f"chunk {chunk.id} ends at {chunk.end:.3f}s beyond file duration {duration:.3f}s"
+            f"chunk {chunk.id} spans {chunk.start:.3f}s to {chunk.end:.3f}s "
+            f"but file duration is {duration:.3f}s"
         )
 
 
@@ -221,6 +234,8 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
                 )
             state.request_count += 1
             state.last_request = body.model_dump(mode="json")
+            empty_text = state.empty_text
+            empty_text_indices = set(state.empty_text_indices)
 
         language = body.options.language or "en"
         return WorkerTranscribeResponse(
@@ -231,12 +246,14 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
                 WorkerChunkResult(
                     id=chunk.id,
                     text=(
-                        f"fake worker transcribed {chunk.id} "
+                        ""
+                        if empty_text or index in empty_text_indices
+                        else f"fake worker transcribed {chunk.id} "
                         f"from {chunk.start:.2f}s to {chunk.end:.2f}s"
                     ),
                     language=language,
                 )
-                for chunk in body.chunks
+                for index, chunk in enumerate(body.chunks)
             ],
         )
 

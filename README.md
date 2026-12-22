@@ -15,7 +15,14 @@ uv run ruff check .
 ```
 
 The default tests generate audio fixtures with ffmpeg and talk to the deterministic fake worker
-over localhost HTTP. They need no GPU, model weights, or external network access.
+over localhost HTTP. They need no GPU, no downloaded model weights, and no external network
+access.
+
+The gateway bundles the MIT-licensed Silero VAD ONNX model in
+`src/asr_gateway/assets/` (pinned release and checksum in `PROVENANCE.md`) and runs it on CPU
+with `onnxruntime`. VAD threshold (default `0.5`), minimum speech duration (`250` ms), minimum
+silence duration (`100` ms), and speech padding (`30` ms) are configurable under `[vad]` in the
+gateway config.
 
 ## Running the gateway
 

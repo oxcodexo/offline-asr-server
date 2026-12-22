@@ -99,7 +99,7 @@ def test_language_and_full_chunk_list_are_sent_in_one_worker_call(
     chunk = last_request["chunks"][0]
     assert chunk["id"] == "chunk-000"
     assert chunk["path"].startswith(str(gateway_files.state))
-    assert chunk["path"].endswith("normalized.wav")
+    assert chunk["path"].endswith("chunk-000.wav")
     assert chunk["start"] == 0.0
     assert chunk["end"] == pytest.approx(1.0, abs=0.01)
     assert last_request["options"]["language"] == "fr"
@@ -258,7 +258,7 @@ def test_unsupported_response_format_returns_422_without_calling_the_worker(
 ) -> None:
     audio = generate_audio(tmp_path / "clip.wav", seconds=0.5)
 
-    response = post_audio(client, auth_headers, audio, response_format="verbose_json")
+    response = post_audio(client, auth_headers, audio, response_format="xml")
 
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "unsupported_response_format"

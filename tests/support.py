@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import array
 import json
+import math
 import socket
 import subprocess
 import wave
@@ -12,8 +14,38 @@ from typing import Any
 
 import httpx
 
+from asr_gateway.vad import SpeechRegion
+from asr_gateway.wav_io import inspect_wav
+
 API_KEY = "sk-test-key"
 INTERNAL_TOKEN = "test-internal-token"
+
+
+class WholeAudioSpeechDetector:
+    """Test VAD that treats the entire normalized clip as speech."""
+
+    def detect(self, audio_path: Path) -> list[SpeechRegion]:
+        info = inspect_wav(audio_path)
+        return [SpeechRegion(start_sample=0, end_sample=info.frames)]
+
+
+class RegionListDetector:
+    """Test VAD returning fixed speech regions expressed in seconds."""
+
+    def __init__(self, regions: list[tuple[float, float]]) -> None:
+        self._regions = regions
+
+    def detect(self, audio_path: Path) -> list[SpeechRegion]:
+        info = inspect_wav(audio_path)
+        result: list[SpeechRegion] = []
+        for start, end in self._regions:
+            start_sample = max(0, min(info.frames, round(start * info.sample_rate)))
+            end_sample = max(0, min(info.frames, round(end * info.sample_rate)))
+            if end_sample > start_sample:
+                result.append(
+                    SpeechRegion(start_sample=start_sample, end_sample=end_sample)
+                )
+        return result
 
 
 def free_port() -> int:
@@ -41,6 +73,7 @@ def write_gateway_files(
     enabled: bool = True,
     api_keys: list[tuple[str, str]] | None = None,
     port: int = 8080,
+    chunk_max_seconds: float = 30.0,
 ) -> GatewayFiles:
     model_path = root / "models" / model_id
     model_path.mkdir(parents=True, exist_ok=True)
@@ -56,6 +89,7 @@ def write_gateway_files(
         "gpu_ids = [0]\n"
         "gpu_memory_utilization = 0.9\n"
         "tensor_parallel_size = 1\n"
+        f"chunk_max_seconds = {chunk_max_seconds!r}\n"
         'languages = ["en", "fr"]\n'
         "capabilities = { segments = true }\n",
         encoding="utf-8",
@@ -137,6 +171,47 @@ def write_wav(
         wav.setframerate(sample_rate)
         wav.writeframes(b"\x00\x00" * frame_count * channels)
     return path
+
+
+def write_pcm_wav(
+    path: Path, samples: list[float], *, sample_rate: int = 16_000
+) -> Path:
+    pcm = array.array(
+        "h",
+        (max(-32768, min(32767, int(round(value * 32767)))) for value in samples),
+    )
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(pcm.tobytes())
+    return path
+
+
+def speech_like_sample(seconds: float) -> float:
+    """Deterministic amplitude-modulated tone that Silero VAD detects as speech."""
+
+    carrier = math.sin(2 * math.pi * 200 * seconds)
+    envelope = 0.5 + 0.5 * math.sin(2 * math.pi * 4 * seconds)
+    return 0.5 * carrier * envelope
+
+
+def write_speech_like_wav(
+    path: Path,
+    *,
+    duration_seconds: float,
+    speech_intervals: list[tuple[float, float]],
+    sample_rate: int = 16_000,
+) -> Path:
+    frame_count = round(duration_seconds * sample_rate)
+    samples: list[float] = []
+    for index in range(frame_count):
+        seconds = index / sample_rate
+        if any(start <= seconds < end for start, end in speech_intervals):
+            samples.append(speech_like_sample(seconds))
+        else:
+            samples.append(0.0)
+    return write_pcm_wav(path, samples, sample_rate=sample_rate)
 
 
 def generate_audio(path: Path, *, seconds: float = 1.0, audio_format: str = "wav") -> Path:

@@ -72,7 +72,7 @@ Request:
   "chunks": [
     {
       "id": "chunk-000",
-      "path": "/var/lib/asr/requests/3f0c7d9e8a4b4f0f9f0f3d1b2c3a4e5f/normalized.wav",
+      "path": "/var/lib/asr/requests/3f0c7d9e8a4b4f0f9f0f3d1b2c3a4e5f/chunks/chunk-000.wav",
       "start": 0.0,
       "end": 30.0
     }
@@ -92,7 +92,7 @@ Fields:
 | `model.id` | Public model ID selected by the gateway. |
 | `model.path` | Model snapshot directory already mounted read-only in the worker. |
 | `chunks[].id` | Stable chunk identifier; results are matched by this ID. |
-| `chunks[].path` | Path to a normalized 16 kHz mono WAV chunk on the shared state volume. |
+| `chunks[].path` | Path to a normalized 16 kHz mono WAV chunk on the shared state volume; it contains the audio slice for the chunk's span. |
 | `chunks[].start` / `end` | Chunk offsets in seconds within the source audio. |
 | `options.language` | Optional language hint. |
 | `options.adapter_options` | Namespaced adapter-specific options, passed through unchanged. |
@@ -118,9 +118,10 @@ Rules:
 
 - The response chunk order and IDs must match the request exactly.
 - `text` is the adapter-normalized transcript for that chunk. Empty text is allowed.
-- `language` is optional; the gateway falls back to the requested hint when absent.
+- `language` is optional; the gateway reports the response language, falling back to a
+  per-chunk language or the requested hint when available.
 - Workers must not fabricate timestamps. Segment timestamps are derived by the gateway from
-  chunk offsets.
+  chunk offsets; empty chunk text is allowed and never replaced with invented text.
 
 ## Fake worker
 
@@ -132,9 +133,10 @@ WAV, then returns deterministic text for each chunk:
 fake worker transcribed chunk-000 from 0.00s to 1.00s
 ```
 
-Test-only control endpoints (also token-protected) inject delays and failures:
+Test-only control endpoints (also token-protected) inject delays, failures, and empty
+transcripts:
 
-- `POST /_control` with `{"delay_seconds": 0.2, "fail_next": 1, "failure_status": 503, "failure_message": "..."}`
+- `POST /_control` with `{"delay_seconds": 0.2, "fail_next": 1, "failure_status": 503, "failure_message": "...", "empty_text": false, "empty_text_indices": [1]}`
 - `DELETE /_control` resets the state.
 - `GET /_control` reads the current state.
 - `GET /_control/last-request` returns the last transcription request.

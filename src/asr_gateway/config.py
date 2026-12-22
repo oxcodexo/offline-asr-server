@@ -26,6 +26,13 @@ from asr_gateway.manifest import (
     validate_model_reference,
 )
 from asr_gateway.toml_io import TomlFileError, format_validation_errors, read_toml
+from asr_gateway.vad import (
+    DEFAULT_MIN_SILENCE_DURATION_MS,
+    DEFAULT_MIN_SPEECH_DURATION_MS,
+    DEFAULT_SPEECH_PAD_MS,
+    DEFAULT_THRESHOLD,
+    VadParameters,
+)
 
 DEFAULT_RATE_LIMIT_PER_MINUTE = 60
 
@@ -66,6 +73,24 @@ class ManifestSettings(BaseModel):
     path: Path
 
 
+class VadSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_path: Path | None = None
+    threshold: float = Field(default=DEFAULT_THRESHOLD, gt=0, lt=1)
+    min_speech_duration_ms: int = Field(default=DEFAULT_MIN_SPEECH_DURATION_MS, ge=0)
+    min_silence_duration_ms: int = Field(default=DEFAULT_MIN_SILENCE_DURATION_MS, ge=0)
+    speech_pad_ms: int = Field(default=DEFAULT_SPEECH_PAD_MS, ge=0)
+
+    def parameters(self) -> VadParameters:
+        return VadParameters(
+            threshold=self.threshold,
+            min_speech_duration_ms=self.min_speech_duration_ms,
+            min_silence_duration_ms=self.min_silence_duration_ms,
+            speech_pad_ms=self.speech_pad_ms,
+        )
+
+
 class GatewaySettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -73,6 +98,7 @@ class GatewaySettings(BaseModel):
     state: StateSettings
     limits: LimitSettings = Field(default_factory=LimitSettings)
     worker: WorkerSettings = Field(default_factory=WorkerSettings)
+    vad: VadSettings = Field(default_factory=VadSettings)
     manifest: ManifestSettings
 
 
@@ -225,6 +251,12 @@ def load_settings(config_path: Path, secrets_path: Path) -> Settings:
     config_directory = config_path.parent
     gateway.state.directory = _resolve_path(config_directory, gateway.state.directory)
     gateway.manifest.path = _resolve_path(config_directory, gateway.manifest.path)
+    if gateway.vad.model_path is not None:
+        gateway.vad.model_path = _resolve_path(config_directory, gateway.vad.model_path)
+        if not gateway.vad.model_path.is_file():
+            raise ConfigError(
+                f"VAD model file does not exist: {gateway.vad.model_path}"
+            )
 
     try:
         manifest = load_manifest(gateway.manifest.path)

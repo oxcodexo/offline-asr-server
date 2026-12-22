@@ -30,6 +30,72 @@ def test_limit_defaults_match_the_spec() -> None:
     assert limits.max_upload_bytes == 200 * 1024 * 1024
 
 
+def test_vad_defaults_match_the_bundled_model(tmp_path: Path) -> None:
+    files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
+
+    settings = load_settings(files.config, files.secrets)
+
+    vad = settings.gateway.vad
+    assert vad.model_path is None
+    assert vad.threshold == 0.5
+    assert vad.min_speech_duration_ms == 250
+    assert vad.min_silence_duration_ms == 100
+    assert vad.speech_pad_ms == 30
+    parameters = vad.parameters()
+    assert parameters.threshold == 0.5
+    assert parameters.min_speech_duration_ms == 250
+    assert parameters.min_silence_duration_ms == 100
+    assert parameters.speech_pad_ms == 30
+
+
+def test_vad_settings_are_configurable(tmp_path: Path) -> None:
+    files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
+    custom_model = tmp_path / "custom_vad.onnx"
+    custom_model.write_bytes(b"placeholder")
+    files.config.write_text(
+        files.config.read_text(encoding="utf-8")
+        + "\n[vad]\n"
+        'model_path = "custom_vad.onnx"\n'
+        "threshold = 0.65\n"
+        "min_speech_duration_ms = 300\n"
+        "min_silence_duration_ms = 150\n"
+        "speech_pad_ms = 50\n",
+        encoding="utf-8",
+    )
+
+    settings = load_settings(files.config, files.secrets)
+
+    vad = settings.gateway.vad
+    assert vad.model_path == custom_model.resolve()
+    assert vad.threshold == 0.65
+    assert vad.min_speech_duration_ms == 300
+    assert vad.min_silence_duration_ms == 150
+    assert vad.speech_pad_ms == 50
+
+
+def test_invalid_vad_threshold_fails_at_startup(tmp_path: Path) -> None:
+    files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
+    files.config.write_text(
+        files.config.read_text(encoding="utf-8") + "\n[vad]\nthreshold = 1.5\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="threshold"):
+        load_settings(files.config, files.secrets)
+
+
+def test_missing_vad_model_path_fails_at_startup(tmp_path: Path) -> None:
+    files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
+    files.config.write_text(
+        files.config.read_text(encoding="utf-8")
+        + '\n[vad]\nmodel_path = "missing_vad.onnx"\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="VAD model file does not exist"):
+        load_settings(files.config, files.secrets)
+
+
 def test_relative_paths_resolve_against_the_config_directory(tmp_path: Path) -> None:
     files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
     files.config.write_text(

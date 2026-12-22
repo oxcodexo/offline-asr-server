@@ -88,6 +88,50 @@ def test_transcribe_returns_deterministic_chunk_text(
     ]
 
 
+def test_transcribe_preserves_chunk_order_and_empty_text(
+    worker_url: str, tmp_path: Path
+) -> None:
+    first = write_wav(
+        tmp_path / "first.wav", seconds=0.5, sample_rate=16_000, channels=1
+    )
+    second = write_wav(
+        tmp_path / "second.wav", seconds=0.75, sample_rate=16_000, channels=1
+    )
+    payload = transcribe_payload(first)
+    payload["chunks"] = [
+        {
+            "id": "chunk-000",
+            "path": str(first),
+            "start": 0.25,
+            "end": 0.75,
+        },
+        {
+            "id": "chunk-001",
+            "path": str(second),
+            "start": 2.0,
+            "end": 2.75,
+        },
+    ]
+    control_fake_worker(worker_url, empty_text_indices=[0])
+
+    response = httpx.post(
+        f"{worker_url}/transcribe",
+        json=payload,
+        headers=fake_worker_headers(),
+        timeout=5.0,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["chunks"] == [
+        {"id": "chunk-000", "text": "", "language": "en"},
+        {
+            "id": "chunk-001",
+            "text": "fake worker transcribed chunk-001 from 2.00s to 2.75s",
+            "language": "en",
+        },
+    ]
+
+
 def test_transcribe_validates_the_audio_shape(worker_url: str, tmp_path: Path) -> None:
     stereo_44k = write_wav(
         tmp_path / "clip.wav", seconds=0.5, sample_rate=44_100, channels=2
