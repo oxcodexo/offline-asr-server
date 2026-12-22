@@ -42,6 +42,9 @@ RUN python -c "from importlib.metadata import version; from importlib.util impor
     assert version('qwen-asr') == '0.0.6'; \
     assert version('transformers') == '4.57.6'; \
     assert version('torch') == '2.9.1+cu130'; \
+    assert version('fastapi') == '0.168.4'; \
+    assert version('pydantic') == '2.14.4'; \
+    assert version('uvicorn') == '0.58.0'; \
     assert find_spec('vllm') is None; \
     import qwen_asr; \
     import asr_worker_qwen_hf.app"

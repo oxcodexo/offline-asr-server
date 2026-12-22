@@ -75,6 +75,18 @@ def _token_from_entry(entry: Any) -> str | None:
     return None
 
 
+def _string_int_map(payload: Any) -> dict[str, int]:
+    if not isinstance(payload, dict):
+        return {}
+    return {
+        token: token_id
+        for token, token_id in payload.items()
+        if isinstance(token, str)
+        and isinstance(token_id, int)
+        and not isinstance(token_id, bool)
+    }
+
+
 def _token_id_maps(directory: Path) -> list[dict[str, int]]:
     maps: list[dict[str, int]] = []
 
@@ -111,37 +123,19 @@ def _token_id_maps(directory: Path) -> list[dict[str, int]]:
                 maps.append(tokens)
         model = tokenizer.get("model")
         if isinstance(model, dict):
-            vocab = model.get("vocab")
-            if isinstance(vocab, dict):
-                tokens = {
-                    token: token_id
-                    for token, token_id in vocab.items()
-                    if isinstance(token, str) and isinstance(token_id, int)
-                }
-                if tokens:
-                    maps.append(tokens)
-
-    added_tokens_path = directory / "added_tokens.json"
-    if added_tokens_path.is_file():
-        added_tokens = _load_json(directory, "added_tokens.json")
-        if isinstance(added_tokens, dict):
-            tokens = {
-                token: token_id
-                for token, token_id in added_tokens.items()
-                if isinstance(token, str) and isinstance(token_id, int)
-            }
+            tokens = _string_int_map(model.get("vocab"))
             if tokens:
                 maps.append(tokens)
 
-    vocab = _load_json(directory, "vocab.json")
-    if isinstance(vocab, dict):
-        tokens = {
-            token: token_id
-            for token, token_id in vocab.items()
-            if isinstance(token, str) and isinstance(token_id, int)
-        }
+    added_tokens_path = directory / "added_tokens.json"
+    if added_tokens_path.is_file():
+        tokens = _string_int_map(_load_json(directory, "added_tokens.json"))
         if tokens:
             maps.append(tokens)
+
+    tokens = _string_int_map(_load_json(directory, "vocab.json"))
+    if tokens:
+        maps.append(tokens)
 
     return maps
 
@@ -215,7 +209,7 @@ def _validate_config(directory: Path) -> None:
             "snapshot config is not a Qwen3 ASR model configuration"
         )
     declared_dtype = config.get("dtype", config.get("torch_dtype"))
-    if declared_dtype is not None and str(declared_dtype).lower() not in {
+    if declared_dtype is None or str(declared_dtype).lower() not in {
         "bfloat16",
         "bf16",
     }:

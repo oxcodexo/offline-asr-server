@@ -328,11 +328,15 @@ def test_runtime_deterministic_exception_is_non_retryable() -> None:
     assert excinfo.value.retryable is False
 
 
+FakeCudaOutOfMemoryError = type("OutOfMemoryError", (RuntimeError,), {})
+
+
 @pytest.mark.parametrize(
     ("error", "expected_code"),
     [
         (RuntimeError("CUDA exploded"), "inference_failed"),
         (MemoryError("oom"), "out_of_memory"),
+        (FakeCudaOutOfMemoryError("CUDA out of memory"), "out_of_memory"),
     ],
 )
 def test_runtime_infrastructure_exception_is_retryable(

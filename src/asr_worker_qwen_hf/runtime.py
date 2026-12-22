@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import MutableMapping, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -208,12 +207,8 @@ class TransformersQwenRuntime:
             gpu_id=gpu_id,
             gpu_memory_utilization=gpu_memory_utilization,
         )
-        eos_token_id = tokenizer_eos_token_id(
-            components.processor.tokenizer,
-            fallback=components.eos_token_id,
-        )
         self._components = components
-        self._eos_token_id = eos_token_id
+        self._eos_token_id = components.eos_token_id
 
     def generate_batch(
         self,
@@ -255,16 +250,14 @@ class TransformersQwenRuntime:
         )
         inputs = inputs.to(model.device).to(model.dtype)
         batch_max_new_tokens = max(item.max_new_tokens for item in items)
-        no_grad = getattr(components.torch, "no_grad", None)
-        context = no_grad() if callable(no_grad) else nullcontext()
-        with context:
+        with components.torch.no_grad():
             generated = model.generate(
                 **inputs,
                 max_new_tokens=batch_max_new_tokens,
                 do_sample=False,
                 eos_token_id=self._eos_token_id,
             )
-        sequences = getattr(generated, "sequences", generated)
+        sequences = generated.sequences
         prompt_length = int(inputs["input_ids"].shape[1])
         new_tokens = sequences[:, prompt_length:]
         decoded = processor.batch_decode(

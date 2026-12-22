@@ -23,7 +23,7 @@ from asr_contracts import (
     WorkerTranscribeResponse,
 )
 from asr_contracts.http import http_error_code, parse_bearer_token
-from asr_worker_qwen_hf.adapters import QwenHfAdapter, create_adapter
+from asr_worker_qwen_hf.adapters import create_adapter
 from asr_worker_qwen_hf.audio import decode_chunk_wav
 from asr_worker_qwen_hf.config import WorkerConfig
 from asr_worker_qwen_hf.errors import (
@@ -173,8 +173,13 @@ def create_worker_app(
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
-        request: Request, _exc: RequestValidationError
+        request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        body = getattr(exc, "body", None)
+        if isinstance(body, dict):
+            body_request_id = body.get("request_id")
+            if isinstance(body_request_id, str) and body_request_id:
+                request.state.request_id = body_request_id
         error = InvalidRequestError("invalid transcription request shape")
         request.state.error_code = error.code
         return _error_response(error)
@@ -205,6 +210,15 @@ def create_worker_app(
         request: Request, call_next: Any
     ) -> Any:
         started = time.perf_counter()
+        request.state.request_id = request.headers.get("x-request-id")
+        request_context: dict[str, Any] = {
+            "component": COMPONENT,
+            "worker_id": config.worker_id,
+            "model_id": getattr(request.state, "model_id", config.model_id),
+            "request_id": getattr(request.state, "request_id", None),
+            "method": request.method,
+            "path": request.url.path,
+        }
         try:
             response = await call_next(request)
         except Exception:
@@ -212,16 +226,9 @@ def create_worker_app(
             logger.error(
                 "worker request failed",
                 extra={
+                    **request_context,
+                    "request_id": getattr(request.state, "request_id", None),
                     "event": "request.failed",
-                    "component": COMPONENT,
-                    "worker_id": config.worker_id,
-                    "model_id": config.model_id,
-                    "request_id": (
-                        getattr(request.state, "request_id", None)
-                        or request.headers.get("x-request-id")
-                    ),
-                    "method": request.method,
-                    "path": request.url.path,
                     "status_code": 500,
                     "duration_ms": duration_ms,
                     "error_code": "worker_failure",
@@ -230,20 +237,12 @@ def create_worker_app(
             raise
 
         duration_ms = round((time.perf_counter() - started) * 1000, 3)
-        request_id = (
-            getattr(request.state, "request_id", None)
-            or request.headers.get("x-request-id")
-        )
         status_code = int(response.status_code)
         event = "request.completed" if status_code < 400 else "request.failed"
         extra: dict[str, Any] = {
+            **request_context,
+            "request_id": getattr(request.state, "request_id", None),
             "event": event,
-            "component": COMPONENT,
-            "worker_id": config.worker_id,
-            "model_id": getattr(request.state, "model_id", config.model_id),
-            "request_id": request_id,
-            "method": request.method,
-            "path": request.url.path,
             "status_code": status_code,
             "duration_ms": duration_ms,
             "error_code": getattr(request.state, "error_code", None),
@@ -313,8 +312,6 @@ def create_worker_app(
             )
 
         adapter_options = parse_adapter_options(body.options.adapter_options)
-        adapter = app.state.adapter
-        assert isinstance(adapter, QwenHfAdapter)
         adapter.validate_language_hint(body.options.language)
         _validate_chunks(body.chunks)
         decoded_chunks = [decode_chunk_wav(chunk) for chunk in body.chunks]

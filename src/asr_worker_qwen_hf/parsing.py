@@ -9,8 +9,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from asr_contracts.languages import normalize_language
 from asr_worker_qwen_hf.errors import InvalidAdapterOptionsError
+from asr_worker_qwen_hf.languages import normalize_language
 
 ASR_TEXT_MARKER = "<asr_text>"
 DEFAULT_MAX_NEW_TOKENS_PER_SECOND = 10.0
@@ -64,14 +64,19 @@ _KNOWN_LANGUAGE_NAMES = sorted(
 _KNOWN_LANGUAGE_PATTERN = "|".join(
     re.escape(name) for name in _KNOWN_LANGUAGE_NAMES
 )
+# Unknown language labels are accepted only when a boundary separates the
+# label from the transcript (whitespace, end, or a new CamelCase word).
+_UNKNOWN_LANGUAGE_PATTERN = r"[A-Z][a-z]+(?=[A-Z\s]|$)|[a-z]+(?=\s|$)"
+_LANGUAGE_TOKEN_PATTERN = (
+    rf"(?i:{_KNOWN_LANGUAGE_PATTERN})|{_UNKNOWN_LANGUAGE_PATTERN}"
+)
 _LANGUAGE_PREFIX_RE = re.compile(
-    rf"^language\s+(?P<lang>{_KNOWN_LANGUAGE_PATTERN}|[A-Za-z]+)"
+    rf"^(?i:language)\s+(?P<lang>{_LANGUAGE_TOKEN_PATTERN})"
     r"\s*(?:<asr_text>)?\s*(?P<text>.*)$",
-    re.IGNORECASE | re.DOTALL,
+    re.DOTALL,
 )
 _LANGUAGE_META_RE = re.compile(
-    rf"^language\s+(?P<lang>{_KNOWN_LANGUAGE_PATTERN}|[A-Za-z]+)",
-    re.IGNORECASE,
+    rf"^(?i:language)\s+(?P<lang>{_LANGUAGE_TOKEN_PATTERN})"
 )
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -121,6 +126,15 @@ def strip_prompt_tokens(raw: str) -> str:
     return _LEADING_ROLE_RE.sub("", cleaned, count=1).strip()
 
 
+def _parsed_language(raw_language: str, text: str) -> ParsedTranscript:
+    if raw_language.lower() == "none":
+        return ParsedTranscript(language=None, text=text)
+    return ParsedTranscript(
+        language=map_language_name(raw_language),
+        text=text,
+    )
+
+
 def parse_asr_text(
     raw: str, *, fallback_language: str | None = None
 ) -> ParsedTranscript:
@@ -138,24 +152,14 @@ def parse_asr_text(
         )
         meta_match = _LANGUAGE_META_RE.match(meta)
         if meta_match is not None:
-            raw_language = meta_match.group("lang")
-            if raw_language.lower() == "none":
-                return ParsedTranscript(language=None, text=text)
-            return ParsedTranscript(
-                language=map_language_name(raw_language),
-                text=text,
-            )
+            return _parsed_language(meta_match.group("lang"), text)
         return ParsedTranscript(language=fallback_language, text=text)
 
     match = _LANGUAGE_PREFIX_RE.match(cleaned)
     if match is not None:
-        raw_language = match.group("lang")
-        text = normalize_transcript_text(match.group("text"))
-        if raw_language.lower() == "none":
-            return ParsedTranscript(language=None, text=text)
-        return ParsedTranscript(
-            language=map_language_name(raw_language),
-            text=text,
+        return _parsed_language(
+            match.group("lang"),
+            normalize_transcript_text(match.group("text")),
         )
 
     return ParsedTranscript(

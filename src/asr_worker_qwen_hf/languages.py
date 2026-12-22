@@ -1,4 +1,4 @@
-"""Canonical language-code normalization shared by the gateway and workers."""
+"""Canonical language-code normalization shared by the qwen-hf worker modules."""
 
 from __future__ import annotations
 

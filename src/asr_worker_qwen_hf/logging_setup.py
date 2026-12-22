@@ -20,7 +20,6 @@ EXTRA_FIELDS = (
     "duration_ms",
     "adapter",
     "gpu_id",
-    "chunk_count",
     "error_code",
     "error_type",
     "error",

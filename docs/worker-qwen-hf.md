@@ -49,8 +49,9 @@ flags override the environment; `--token` overrides
 | Log level | `ASR_WORKER_LOG_LEVEL` | `--log-level` | `INFO` |
 
 Logs are structured JSON on stdout and include `worker_id`, `model_id`, and
-`request_id`. Audio bytes, transcript text, and the internal token are never
-logged by default.
+`request_id` (taken from the request body, or from the `X-Request-ID` header
+for early auth/validation failures). Audio bytes, transcript text, and the
+internal token are never logged by default.
 
 ## Startup snapshot validation
 

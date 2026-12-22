@@ -4,24 +4,13 @@ import json
 import struct
 from pathlib import Path
 
+from asr_worker_qwen_hf.snapshot import REQUIRED_FILES_BY_ADAPTER
+
 DEFAULT_EOS_IDS = {"fihria": 2, "moulsot": 151645}
 DEFAULT_ASR_TEXT_IDS = {"fihria": 61, "moulsot": 151704}
 
-FIHIRIA_REQUIRED_FILES = (
-    "config.json",
-    "generation_config.json",
-    "preprocessor_config.json",
-    "tokenizer_config.json",
-    "tokenizer.json",
-    "vocab.json",
-    "merges.txt",
-    "special_tokens_map.json",
-    "chat_template.json",
-)
-MOULSOT_REQUIRED_FILES = (
-    *FIHIRIA_REQUIRED_FILES,
-    "added_tokens.json",
-)
+FIHIRIA_REQUIRED_FILES = REQUIRED_FILES_BY_ADAPTER["fihria"]
+MOULSOT_REQUIRED_FILES = REQUIRED_FILES_BY_ADAPTER["moulsot"]
 
 
 def safetensors_bytes(

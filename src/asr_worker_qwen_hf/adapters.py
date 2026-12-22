@@ -8,13 +8,13 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 
-from asr_contracts.languages import normalize_language_hint
 from asr_worker_qwen_hf.errors import (
     InvalidLanguageError,
     RuntimeFailureError,
     UnsupportedLanguageError,
     classify_runtime_exception,
 )
+from asr_worker_qwen_hf.languages import normalize_language_hint
 from asr_worker_qwen_hf.parsing import (
     QWEN_LANGUAGE_DISPLAY_BY_CODE,
     AdapterOptions,
@@ -51,7 +51,6 @@ class _LanguagePlan:
 class QwenHfAdapter:
     """Shared chunk batching, language handling, and parsing for qwen-hf models."""
 
-    adapter_name: str
     default_force_language: str | None = None
     default_fallback_language: str | None = None
 
@@ -141,13 +140,10 @@ class QwenHfAdapter:
 class FihriaAdapter(QwenHfAdapter):
     """fihrIA-ASR adapter using the snapshot tokenizer and language-prefix parsing."""
 
-    adapter_name = "fihria"
-
 
 class MoulsotAdapter(QwenHfAdapter):
     """MoulSot v0.3 adapter sharing the qwen-asr pipeline and output cleanup."""
 
-    adapter_name = "moulsot"
     default_force_language = "Arabic"
     default_fallback_language = "ar"
 

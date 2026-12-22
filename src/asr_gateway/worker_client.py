@@ -27,7 +27,10 @@ class WorkerClient:
     ) -> WorkerTranscribeResponse:
         if model.worker_url is None:
             raise WorkerError("model has no worker endpoint configured")
-        headers = {"Authorization": f"Bearer {self._internal_token}"}
+        headers = {
+            "Authorization": f"Bearer {self._internal_token}",
+            "X-Request-ID": request.request_id,
+        }
         timeout = httpx.Timeout(self._request_timeout_seconds, connect=5.0)
         try:
             async with httpx.AsyncClient(

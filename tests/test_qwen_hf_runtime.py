@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import types
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -197,6 +198,11 @@ def test_load_transformers_components_falls_back_to_snapshot_eos_when_tokenizer_
     assert components.eos_token_id == 151645
 
 
+class FakeTorch:
+    def no_grad(self) -> Any:
+        return nullcontext()
+
+
 class FakeTensor:
     def __init__(self, values: list[list[int]]) -> None:
         self.values = values
@@ -291,7 +297,7 @@ def test_generation_uses_tokenizer_eos_and_batch_max_new_tokens(
     fake_processor = FakeProcessor()
     fake_model = FakeModel()
     components = LoadedComponents(
-        torch=types.SimpleNamespace(),
+        torch=FakeTorch(),
         processor=fake_processor,
         model=fake_model,
         eos_token_id=2,
@@ -338,7 +344,7 @@ def test_generation_without_language_hint_uses_plain_prompt(tmp_path: Path) -> N
     fake_processor.tokenizer.eos_token_id = 151645
     fake_model = FakeModel()
     components = LoadedComponents(
-        torch=types.SimpleNamespace(),
+        torch=FakeTorch(),
         processor=fake_processor,
         model=fake_model,
         eos_token_id=151645,
@@ -365,7 +371,7 @@ def test_short_audio_is_padded_to_half_a_second_before_processor(
     fake_processor = FakeProcessor()
     fake_model = FakeModel()
     components = LoadedComponents(
-        torch=types.SimpleNamespace(),
+        torch=FakeTorch(),
         processor=fake_processor,
         model=fake_model,
         eos_token_id=2,

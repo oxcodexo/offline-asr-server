@@ -164,6 +164,7 @@ def test_transcribe_validates_the_request_shape(worker_url: str, tmp_path: Path)
 
     assert response.status_code == 422
     assert response.json()["error"]["type"] == "worker_error"
+    assert response.json()["error"]["retryable"] is False
 
 
 def test_fake_worker_supports_injected_delays(worker_url: str, tmp_path: Path) -> None:
@@ -211,4 +212,5 @@ def test_fake_worker_supports_injected_failures(worker_url: str, tmp_path: Path)
 
     assert failed.status_code == 503
     assert failed.json()["error"]["message"] == "injected worker outage"
+    assert failed.json()["error"]["retryable"] is True
     assert recovered.status_code == 200

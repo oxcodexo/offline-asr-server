@@ -538,3 +538,34 @@ def test_worker_logs_worker_model_request_ids_without_transcript_or_token(
         and record.get("model_id") == "fihria-asr-0.6b"
         for record in records
     )
+
+
+def test_worker_logs_request_id_for_auth_and_shape_failures(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging(logging.INFO)
+    config = make_config(tmp_path)
+    app = create_worker_app(config, runtime=RecordingRuntime())
+
+    with TestClient(app) as client:
+        unauthorized = client.post(
+            "/transcribe",
+            json={},
+            headers={"X-Request-ID": "auth-failure-123"},
+        )
+        invalid_shape = client.post(
+            "/transcribe",
+            json={"request_id": "shape-failure-456", "model": {"id": config.model_id}},
+            headers=HEADERS,
+        )
+
+    assert unauthorized.status_code == 401
+    assert invalid_shape.status_code == 422
+    output = capsys.readouterr().out
+    assert TOKEN not in output
+    records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    failed = [record for record in records if record.get("event") == "request.failed"]
+    assert any(record.get("request_id") == "auth-failure-123" for record in failed)
+    assert any(record.get("request_id") == "shape-failure-456" for record in failed)
+    assert all(record.get("worker_id") == "worker-test" for record in failed)

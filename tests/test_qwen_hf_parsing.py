@@ -61,6 +61,12 @@ def test_language_prefix_parser_matches_known_language_name_when_run_in() -> Non
     assert parse_asr_text("language EnglishHello world") == ParsedTranscript(
         language="en", text="Hello world"
     )
+    assert parse_asr_text("language UrduHello world") == ParsedTranscript(
+        language=None, text="Hello world"
+    )
+    assert parse_asr_text("language Urdu Hello world") == ParsedTranscript(
+        language=None, text="Hello world"
+    )
 
 
 def test_marker_and_prompt_tokens_are_stripped_deterministically() -> None:

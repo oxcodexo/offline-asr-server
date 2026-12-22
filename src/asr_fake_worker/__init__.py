@@ -112,11 +112,14 @@ def _worker_error_response(
     status_code: int, message: str, *, code: str
 ) -> JSONResponse:
     envelope = WorkerErrorEnvelope(
-        error=WorkerErrorDetail(message=message, type="worker_error", code=code)
+        error=WorkerErrorDetail(
+            message=message,
+            type="worker_error",
+            code=code,
+            retryable=status_code >= 500,
+        )
     )
-    return JSONResponse(
-        status_code=status_code, content=envelope.model_dump(exclude_none=True)
-    )
+    return JSONResponse(status_code=status_code, content=envelope.model_dump())
 
 
 def _check_chunk(chunk: WorkerChunk) -> None:

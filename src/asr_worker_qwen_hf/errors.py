@@ -86,7 +86,7 @@ class SnapshotValidationError(WorkerError):
     def __init__(self, message: str) -> None:
         super().__init__(
             message,
-            status_code=500,
+            status_code=422,
             code="invalid_snapshot",
             retryable=False,
         )
@@ -113,7 +113,9 @@ def classify_runtime_exception(exc: Exception) -> WorkerError:
         return DeterministicInferenceError(
             "The inference runtime rejected the input as invalid."
         )
-    if isinstance(exc, MemoryError):
+    if isinstance(exc, MemoryError) or any(
+        cls.__name__ == "OutOfMemoryError" for cls in type(exc).__mro__
+    ):
         return RuntimeFailureError(
             "The inference runtime ran out of memory.", code="out_of_memory"
         )

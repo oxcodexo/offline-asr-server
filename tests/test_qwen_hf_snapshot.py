@@ -80,6 +80,7 @@ def test_missing_required_snapshot_files_fail_clearly(
 
     assert missing in str(excinfo.value)
     assert excinfo.value.code == "invalid_snapshot"
+    assert excinfo.value.status_code == 422
     assert excinfo.value.retryable is False
 
 
@@ -117,6 +118,16 @@ def test_non_bf16_weights_are_rejected(tmp_path: Path) -> None:
     )
 
     with pytest.raises(SnapshotValidationError, match="BF16"):
+        validate_snapshot(snapshot, adapter="fihria")
+
+
+def test_config_without_declared_bf16_dtype_is_rejected(tmp_path: Path) -> None:
+    snapshot = write_qwen_snapshot(tmp_path / "fihria")
+    config = json.loads((snapshot / "config.json").read_text(encoding="utf-8"))
+    config.pop("dtype")
+    (snapshot / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    with pytest.raises(SnapshotValidationError, match="bfloat16"):
         validate_snapshot(snapshot, adapter="fihria")
 
 

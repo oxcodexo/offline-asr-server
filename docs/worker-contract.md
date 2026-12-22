@@ -32,7 +32,7 @@ Worker errors use a normalized JSON envelope:
 ```
 
 Validation failures use `422`; infrastructure or runtime failures use `5xx`.
-`retryable` indicates whether the gateway may retry the same request:
+`retryable` indicates whether a caller may retry the same request:
 deterministic request/input or inference errors are `false`, while runtime,
 cold-start, and infrastructure failures are `true`.
 
