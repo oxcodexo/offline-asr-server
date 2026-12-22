@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import wave
 from pathlib import Path
 
 from asr_gateway.chunking import AudioChunk, build_chunks, plan_chunks
@@ -35,7 +36,11 @@ def assert_speech_covered(
 def test_multi_speech_with_silence_groups_at_silence_boundaries(
     tmp_path: Path,
 ) -> None:
-    audio = write_pcm_wav(tmp_path / "multi.wav", [0.0] * (SAMPLE_RATE * 8))
+    audio = write_speech_like_wav(
+        tmp_path / "multi.wav",
+        duration_seconds=8.0,
+        speech_intervals=[(0.5, 1.5), (2.0, 3.0), (4.5, 5.5)],
+    )
     detector = RegionListDetector([(0.5, 1.5), (2.0, 3.0), (4.5, 5.5)])
 
     chunks = build_chunks(
@@ -59,6 +64,13 @@ def test_multi_speech_with_silence_groups_at_silence_boundaries(
         assert info.channels == 1
         assert info.frames == chunk.end_sample - chunk.start_sample
         assert chunk.path.parent == tmp_path / "chunks"
+        with wave.open(str(audio), "rb") as source, wave.open(
+            str(chunk.path), "rb"
+        ) as chunk_file:
+            source.setpos(chunk.start_sample)
+            expected = source.readframes(chunk.end_sample - chunk.start_sample)
+            actual = chunk_file.readframes(chunk.end_sample - chunk.start_sample)
+        assert actual == expected
     assert_speech_covered(
         chunks,
         [
@@ -75,7 +87,12 @@ def test_multi_speech_with_silence_groups_at_silence_boundaries(
 def test_long_continuous_speech_is_split_under_cap_with_full_coverage(
     tmp_path: Path,
 ) -> None:
-    audio = write_pcm_wav(tmp_path / "long.wav", [0.0] * (SAMPLE_RATE * 7))
+    total_samples = SAMPLE_RATE * 7
+    tone = [
+        0.5 * math.sin(2 * math.pi * 440 * index / SAMPLE_RATE)
+        for index in range(total_samples)
+    ]
+    audio = write_pcm_wav(tmp_path / "long.wav", tone)
     detector = RegionListDetector([(0.0, 7.0)])
 
     chunks = build_chunks(
@@ -94,10 +111,10 @@ def test_long_continuous_speech_is_split_under_cap_with_full_coverage(
     assert [chunk.end for chunk in chunks] == [3.0, 5.0, 7.0]
     assert all(chunk.end - chunk.start <= 3.0 for chunk in chunks)
     assert chunks[0].start_sample == 0
-    assert chunks[-1].end_sample == SAMPLE_RATE * 7
+    assert chunks[-1].end_sample == total_samples
     for previous, following in zip(chunks, chunks[1:], strict=False):
         assert previous.end_sample == following.start_sample
-    assert_speech_covered(chunks, [SpeechRegion(0, SAMPLE_RATE * 7)])
+    assert_speech_covered(chunks, [SpeechRegion(0, total_samples)])
 
 
 def test_mid_speech_split_prefers_lowest_energy_dip(tmp_path: Path) -> None:
@@ -132,7 +149,11 @@ def test_mid_speech_split_prefers_lowest_energy_dip(tmp_path: Path) -> None:
 
 
 def test_short_clip_produces_one_exact_chunk(tmp_path: Path) -> None:
-    audio = write_pcm_wav(tmp_path / "short.wav", [0.0] * int(SAMPLE_RATE * 0.8))
+    audio = write_speech_like_wav(
+        tmp_path / "short.wav",
+        duration_seconds=0.8,
+        speech_intervals=[(0.0, 0.8)],
+    )
     detector = RegionListDetector([(0.0, 0.8)])
 
     chunks = build_chunks(
@@ -221,3 +242,20 @@ def test_plan_chunks_never_exceeds_cap_for_many_lengths() -> None:
             assert 0 < end - start <= 3.0 * SAMPLE_RATE
         for previous, following in zip(spans, spans[1:], strict=False):
             assert previous[1] == following[0]
+
+
+def test_plan_chunks_respects_default_30_second_cap() -> None:
+    total_samples = SAMPLE_RATE * 61
+    spans = plan_chunks(
+        [SpeechRegion(0, total_samples)],
+        total_samples=total_samples,
+        sample_rate=SAMPLE_RATE,
+        chunk_max_seconds=30.0,
+    )
+
+    assert spans == [
+        (0, SAMPLE_RATE * 30),
+        (SAMPLE_RATE * 30, SAMPLE_RATE * 30 + SAMPLE_RATE * 31 // 2),
+        (SAMPLE_RATE * 30 + SAMPLE_RATE * 31 // 2, total_samples),
+    ]
+    assert all(0 < end - start <= SAMPLE_RATE * 30 for start, end in spans)

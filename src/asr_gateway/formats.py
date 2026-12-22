@@ -12,20 +12,20 @@ class Segment:
     text: str
 
 
-def format_srt_timestamp(seconds: float) -> str:
+def _format_timestamp(seconds: float, separator: str) -> str:
     total_ms = max(0, int(round(seconds * 1000)))
     hours, remainder = divmod(total_ms, 3_600_000)
     minutes, remainder = divmod(remainder, 60_000)
     secs, millis = divmod(remainder, 1000)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}{separator}{millis:03d}"
+
+
+def format_srt_timestamp(seconds: float) -> str:
+    return _format_timestamp(seconds, ",")
 
 
 def format_vtt_timestamp(seconds: float) -> str:
-    total_ms = max(0, int(round(seconds * 1000)))
-    hours, remainder = divmod(total_ms, 3_600_000)
-    minutes, remainder = divmod(remainder, 60_000)
-    secs, millis = divmod(remainder, 1000)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
+    return _format_timestamp(seconds, ".")
 
 
 def render_srt(segments: list[Segment]) -> str:

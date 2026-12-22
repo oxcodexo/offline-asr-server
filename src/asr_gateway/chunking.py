@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-from asr_gateway.vad import SAMPLE_RATE, SpeechRegion, VoiceActivityDetector
+from asr_gateway.vad import SpeechRegion, VoiceActivityDetector
 from asr_gateway.wav_io import (
     compute_energy_profile,
     inspect_wav,
@@ -226,7 +226,6 @@ def _find_lowest_energy_split(
 
 __all__ = [
     "AudioChunk",
-    "SAMPLE_RATE",
     "build_chunks",
     "normalize_regions",
     "plan_chunks",
