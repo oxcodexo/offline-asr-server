@@ -26,9 +26,10 @@ def validate_allowed_url(url: str, settings: UrlFetchSettings) -> str:
     if any(ord(character) < 0x20 or ord(character) == 0x7F for character in url):
         raise _url_not_allowed("The audio URL contains invalid control characters.")
     try:
+        url.encode("utf-8")
         parsed = urlsplit(url)
         port = parsed.port
-    except ValueError:
+    except (UnicodeError, ValueError):
         raise _url_not_allowed("The audio URL is malformed.") from None
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
@@ -85,7 +86,7 @@ async def fetch_allowed_url(
             code="url_fetch_timeout",
             param="url",
         ) from None
-    except httpx.InvalidURL:
+    except (httpx.InvalidURL, UnicodeError):
         destination.unlink(missing_ok=True)
         raise _url_not_allowed("The audio URL is malformed.") from None
     except httpx.HTTPError:

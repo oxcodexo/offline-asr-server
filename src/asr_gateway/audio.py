@@ -5,7 +5,12 @@ from __future__ import annotations
 import json
 import math
 import subprocess
+import time
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
+
+from asr_gateway.cancellation import raise_if_cancelled
 
 WAV_HEADER_BYTES = 44
 
@@ -18,7 +23,11 @@ class AudioNormalizeError(Exception):
     """ffmpeg could not normalize the uploaded audio."""
 
 
-def probe_duration(path: Path) -> float:
+def probe_duration(
+    path: Path,
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> float:
     command = [
         "ffprobe",
         "-v",
@@ -38,6 +47,7 @@ def probe_duration(path: Path) -> float:
         timeout=60,
         error=AudioProbeError,
         message="ffprobe could not read the audio file",
+        should_cancel=should_cancel,
     )
 
     try:
@@ -60,7 +70,12 @@ def probe_duration(path: Path) -> float:
     return duration
 
 
-def normalize_to_wav_16k_mono(source: Path, destination: Path) -> None:
+def normalize_to_wav_16k_mono(
+    source: Path,
+    destination: Path,
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> None:
     command = [
         "ffmpeg",
         "-nostdin",
@@ -90,6 +105,7 @@ def normalize_to_wav_16k_mono(source: Path, destination: Path) -> None:
         timeout=600,
         error=AudioNormalizeError,
         message="ffmpeg could not decode the audio file",
+        should_cancel=should_cancel,
     )
     try:
         size = destination.stat().st_size
@@ -105,7 +121,16 @@ def _run_command(
     timeout: float,
     error: type[Exception],
     message: str,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if should_cancel is not None:
+        return _run_cancellable_command(
+            command,
+            timeout=timeout,
+            error=error,
+            message=message,
+            should_cancel=should_cancel,
+        )
     try:
         result = subprocess.run(
             command,
@@ -119,6 +144,60 @@ def _run_command(
     if result.returncode != 0:
         raise error(message)
     return result
+
+
+def _run_cancellable_command(
+    command: list[str],
+    *,
+    timeout: float,
+    error: type[Exception],
+    message: str,
+    should_cancel: Callable[[], bool],
+) -> subprocess.CompletedProcess[str]:
+    raise_if_cancelled(should_cancel)
+    started = time.monotonic()
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except OSError as exc:
+        raise error(message) from exc
+    try:
+        while True:
+            raise_if_cancelled(should_cancel)
+            remaining = timeout - (time.monotonic() - started)
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            try:
+                stdout, stderr = process.communicate(timeout=min(0.05, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    except subprocess.TimeoutExpired as exc:
+        _stop_process(process)
+        raise error(message) from exc
+    except BaseException:
+        _stop_process(process)
+        raise
+    if process.returncode != 0:
+        raise error(message)
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def _stop_process(process: subprocess.Popen[str]) -> None:
+    if process.poll() is not None:
+        return
+    with suppress(ProcessLookupError):
+        process.terminate()
+    try:
+        process.communicate(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError):
+            process.kill()
+        process.communicate()
 
 
 def _parse_duration(value: object) -> float | None:

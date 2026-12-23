@@ -6,7 +6,9 @@ import asyncio
 import base64
 import binascii
 import re
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any, cast
 
 from fastapi import UploadFile
 
@@ -16,10 +18,18 @@ from asr_gateway.audio import (
     normalize_to_wav_16k_mono,
     probe_duration,
 )
+from asr_gateway.cancellation import raise_if_cancelled
 from asr_gateway.errors import ApiError
 
 READ_CHUNK_BYTES = 1024 * 1024
 UPLOAD_SUFFIX_PATTERN = re.compile(r"^\.[a-z0-9]{1,8}$")
+BlockingRunner = Callable[..., Awaitable[Any]]
+
+
+async def _to_thread(
+    func: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    return await asyncio.to_thread(func, *args, **kwargs)
 
 
 async def save_upload(upload: UploadFile, destination: Path, max_bytes: int) -> None:
@@ -86,13 +96,22 @@ async def validate_job_audio_duration(
     *,
     max_duration_seconds: float,
     param: str = "file",
+    should_cancel: Callable[[], bool] | None = None,
+    run_blocking: BlockingRunner = _to_thread,
 ) -> float:
     """Probe an async job upload and enforce the global duration cap before enqueue."""
 
+    raise_if_cancelled(should_cancel)
     try:
-        duration = await asyncio.to_thread(probe_duration, upload_path)
+        duration = cast(
+            float,
+            await run_blocking(
+                probe_duration, upload_path, should_cancel=should_cancel
+            ),
+        )
     except AudioProbeError:
         raise unsupported_audio_error(param=param) from None
+    raise_if_cancelled(should_cancel)
     _reject_over_job_duration_cap(duration, max_duration_seconds, param=param)
     return duration
 
@@ -103,24 +122,35 @@ async def prepare_job_audio(
     *,
     max_duration_seconds: float,
     param: str = "file",
+    should_cancel: Callable[[], bool] | None = None,
+    run_blocking: BlockingRunner = _to_thread,
 ) -> float:
+    await validate_job_audio_duration(
+        upload_path,
+        max_duration_seconds=max_duration_seconds,
+        param=param,
+        should_cancel=should_cancel,
+        run_blocking=run_blocking,
+    )
+    raise_if_cancelled(should_cancel)
     try:
-        await validate_job_audio_duration(
+        await run_blocking(
+            normalize_to_wav_16k_mono,
             upload_path,
-            max_duration_seconds=max_duration_seconds,
-            param=param,
+            normalized_path,
+            should_cancel=should_cancel,
         )
-        try:
-            await asyncio.to_thread(
-                normalize_to_wav_16k_mono, upload_path, normalized_path
-            )
-        except AudioNormalizeError:
-            raise unsupported_audio_error(param=param) from None
-    finally:
-        upload_path.unlink(missing_ok=True)
+    except AudioNormalizeError:
+        raise unsupported_audio_error(param=param) from None
+    raise_if_cancelled(should_cancel)
 
     try:
-        normalized_duration = await asyncio.to_thread(probe_duration, normalized_path)
+        normalized_duration = cast(
+            float,
+            await run_blocking(
+                probe_duration, normalized_path, should_cancel=should_cancel
+            ),
+        )
     except AudioProbeError:
         raise ApiError(
             422,
@@ -128,6 +158,7 @@ async def prepare_job_audio(
             code="invalid_audio",
             param=param,
         ) from None
+    raise_if_cancelled(should_cancel)
     _reject_over_job_duration_cap(
         normalized_duration, max_duration_seconds, param=param
     )

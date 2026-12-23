@@ -31,7 +31,7 @@ from asr_gateway.supervisor_client import (
     WorkerRoute,
     WorkerStartupFailed,
 )
-from asr_gateway.vad import VoiceActivityDetector
+from asr_gateway.vad import SpeechRegion, VoiceActivityDetector
 from asr_gateway.worker_client import WorkerClient, WorkerError
 from asr_gateway.worker_router import StaticWorkerRouter
 from tests.support import (
@@ -209,6 +209,50 @@ class FailThenBlockWorkerClient:
             self.blocked.set()
             await asyncio.Event().wait()
         return await self._delegate.transcribe(model, request, base_url=base_url)
+
+
+class BlockingDetector(WholeAudioSpeechDetector):
+    """Block VAD until released, then return the whole clip as speech."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def detect(self, audio_path: Path) -> list[SpeechRegion]:
+        self.entered.set()
+        self.release.wait(timeout=5.0)
+        return super().detect(audio_path)
+
+
+class BlockingSecondProbe:
+    """Let submission validation pass, then block job preparation until cancelled."""
+
+    def __init__(self, duration: float) -> None:
+        self._duration = duration
+        self._lock = threading.Lock()
+        self.calls = 0
+        self.blocked = threading.Event()
+        self.cancelled = threading.Event()
+
+    def __call__(
+        self,
+        path: Path,
+        *,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> float:
+        with self._lock:
+            self.calls += 1
+            call = self.calls
+        if call == 1:
+            return self._duration
+        self.blocked.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if should_cancel is not None and should_cancel():
+                self.cancelled.set()
+                raise asyncio.CancelledError()
+            time.sleep(0.01)
+        raise AssertionError("blocked probe was not cancelled")
 
 
 class ColdStartOnceRouter:
@@ -723,6 +767,24 @@ def test_url_ingestion_allowlist_and_rejections(
                 )
                 assert response.status_code == 422, bad_url
                 assert response.json()["error"]["code"] == code
+            malformed_surrogate = cast(
+                httpx.Response,
+                client.post(
+                    "/v1/jobs",
+                    headers={
+                        **auth_headers,
+                        "Content-Type": "application/json",
+                    },
+                    content=(
+                        b'{"model":"fake-echo","url":'
+                        b'"http://127.0.0.1:1/clip.wav\\ud800"}'
+                    ),
+                ),
+            )
+            assert malformed_surrogate.status_code == 422
+            assert (
+                malformed_surrogate.json()["error"]["code"] == "url_not_allowed"
+            )
             assert requests == []
 
             redirect = submit_json(
@@ -1261,6 +1323,79 @@ def test_delete_active_job_cancels_work_and_removes_audio_and_record(
         time.sleep(0.1)
         assert fake_worker_state(worker_url)["started_count"] == 1
         assert client.get("/v1/jobs", headers=auth_headers).json()["data"] == []
+        assert not job_work_directory(files, job_id).exists()
+        assert_state_audio_dirs_empty(files)
+
+
+def test_delete_during_chunk_planning_waits_and_removes_directory(
+    tmp_path: Path,
+    worker_url: str,
+    auth_headers: dict[str, str],
+) -> None:
+    files = write_gateway_files(tmp_path, worker_url=worker_url)
+    audio = generate_audio(tmp_path / "clip.wav", seconds=0.5)
+    detector = BlockingDetector()
+    app = make_app(files, detector=detector)
+
+    with TestClient(app) as client:
+        response = submit_multipart(client, auth_headers, audio)
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+        assert detector.entered.wait(timeout=5.0)
+
+        release_timer = threading.Timer(0.15, detector.release.set)
+        release_timer.start()
+        try:
+            deleted = client.delete(
+                f"/v1/jobs/{job_id}", headers=auth_headers
+            )
+        finally:
+            release_timer.cancel()
+            detector.release.set()
+        assert deleted.status_code == 204
+        assert not job_work_directory(files, job_id).exists()
+        time.sleep(0.1)
+        assert not job_work_directory(files, job_id).exists()
+        assert (
+            client.get(f"/v1/jobs/{job_id}", headers=auth_headers).status_code
+            == 404
+        )
+        assert_state_audio_dirs_empty(files)
+
+
+def test_shutdown_during_audio_preparation_preserves_upload_for_restart(
+    tmp_path: Path,
+    worker_url: str,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = write_gateway_files(tmp_path, worker_url=worker_url)
+    audio = generate_audio(tmp_path / "clip.wav", seconds=0.5)
+    probe = BlockingSecondProbe(0.5)
+    with monkeypatch.context() as patch:
+        patch.setattr("asr_gateway.ingest.probe_duration", probe)
+        with TestClient(make_app(files)) as client:
+            response = submit_multipart(client, auth_headers, audio)
+            assert response.status_code == 202
+            job_id = response.json()["id"]
+            assert probe.blocked.wait(timeout=5.0)
+
+    assert probe.cancelled.is_set()
+    store = JobStore(files.state / "jobs.sqlite3")
+    try:
+        interrupted = store.get_job(job_id)
+        assert interrupted is not None
+        assert interrupted.status is JobStatus.RUNNING
+        assert interrupted.normalized_path is None
+        assert interrupted.upload_path is not None
+        assert Path(interrupted.upload_path).is_file()
+        assert job_work_directory(files, job_id).is_dir()
+    finally:
+        store.close()
+
+    with TestClient(make_app(files)) as client:
+        detail = wait_for_status(client, auth_headers, job_id, "succeeded")
+        assert "fake worker transcribed chunk-000" in detail["result"]["text"]
         assert not job_work_directory(files, job_id).exists()
         assert_state_audio_dirs_empty(files)
 

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
 
+from asr_gateway.cancellation import raise_if_cancelled
 from asr_gateway.vad import SpeechRegion, VoiceActivityDetector
 from asr_gateway.wav_io import (
     compute_energy_profile,
@@ -107,12 +109,15 @@ def build_chunks(
     detector: VoiceActivityDetector,
     *,
     chunk_max_seconds: float,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> list[AudioChunk]:
     """Run VAD over normalized audio, write chunk WAVs, and return offsets."""
 
+    raise_if_cancelled(should_cancel)
     info = inspect_wav(normalized_path)
     validate_normalized_wav(info)
     regions = normalize_regions(detector.detect(normalized_path), info.frames)
+    raise_if_cancelled(should_cancel)
     if not regions:
         return []
 
@@ -132,10 +137,12 @@ def build_chunks(
         chunk_max_seconds=chunk_max_seconds,
         energies=energies,
     )
+    raise_if_cancelled(should_cancel)
 
     output_directory.mkdir(parents=True, exist_ok=True)
     chunks: list[AudioChunk] = []
     for index, (start_sample, end_sample) in enumerate(spans):
+        raise_if_cancelled(should_cancel)
         chunk_id = f"chunk-{index:03d}"
         destination = output_directory / f"{chunk_id}.wav"
         write_wav_slice(

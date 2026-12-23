@@ -6,10 +6,11 @@ import asyncio
 import contextlib
 import logging
 import shutil
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from asr_contracts import (
     WorkerChunk,
@@ -43,6 +44,7 @@ from asr_gateway.worker_router import WorkerRouter
 logger = logging.getLogger("asr_gateway.jobs")
 ChunkOutcome = Literal["ok", "cancelled", "failed", "deleted"]
 MAX_CHUNK_RETRIES = 1
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,45 @@ class ChunkFailure:
     code: str
     message: str
     retryable: bool
+
+
+class _JobControl:
+    """Per-job cancellation flag and accounting for in-flight thread work."""
+
+    def __init__(self) -> None:
+        self._cancel_event = threading.Event()
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._active_blocking = 0
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @property
+    def idle(self) -> bool:
+        return self._active_blocking == 0
+
+    def begin_blocking(self) -> None:
+        self._active_blocking += 1
+        self._idle.clear()
+
+    def end_blocking(self) -> None:
+        if self._active_blocking == 0:
+            return
+        self._active_blocking -= 1
+        if self._active_blocking == 0:
+            self._idle.set()
+
+    async def wait_idle(self) -> None:
+        await self._idle.wait()
+
+
+def _consume_task_result(task: asyncio.Future[Any]) -> None:
+    with contextlib.suppress(asyncio.CancelledError):
+        task.exception()
 
 
 def job_work_directory(state_directory: Path, job_id: str) -> Path:
@@ -83,6 +124,7 @@ class JobManager:
         self._loop_task: asyncio.Task[None] | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
         self._active_job_tasks: dict[str, asyncio.Task[None]] = {}
+        self._job_controls: dict[str, _JobControl] = {}
         self._aborting_job_ids: set[str] = set()
         self._stopping = False
         self._pending_job_ids: set[str] = set()
@@ -110,12 +152,38 @@ class JobManager:
         """Cancel an active processing task, including its in-flight worker call."""
 
         task = self._active_job_tasks.get(job_id)
-        if task is None or task.done():
-            return
-        self._aborting_job_ids.add(job_id)
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        control = self._job_controls.get(job_id)
+        if control is not None:
+            control.cancel()
+        if task is not None and not task.done():
+            self._aborting_job_ids.add(job_id)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        if control is not None:
+            await control.wait_idle()
+            if self._job_controls.get(job_id) is control:
+                self._job_controls.pop(job_id, None)
+
+    async def _run_blocking(
+        self,
+        control: _JobControl,
+        func: Callable[..., T],
+        *args: Any,
+        **kwargs: Any,
+    ) -> T:
+        """Run blocking work in a thread, remaining cancellable and awaitable."""
+
+        control.begin_blocking()
+        task: asyncio.Task[T] = asyncio.create_task(
+            asyncio.to_thread(func, *args, **kwargs)
+        )
+        task.add_done_callback(lambda _finished: control.end_blocking())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(_consume_task_result)
+            raise
 
     def notify(self) -> None:
         self._wake.set()
@@ -142,9 +210,16 @@ class JobManager:
     async def stop(self) -> None:
         self._stopping = True
         self._wake.set()
+        controls = list(self._job_controls.values())
+        for control in controls:
+            control.cancel()
         tasks = [
             task
-            for task in (self._loop_task, self._cleanup_task)
+            for task in (
+                self._loop_task,
+                self._cleanup_task,
+                *self._active_job_tasks.values(),
+            )
             if task is not None
         ]
         for task in tasks:
@@ -152,6 +227,11 @@ class JobManager:
         for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        for control in controls:
+            await control.wait_idle()
+        self._job_controls.clear()
+        self._active_job_tasks.clear()
+        self._aborting_job_ids.clear()
         self._loop_task = None
         self._cleanup_task = None
 
@@ -195,8 +275,10 @@ class JobManager:
                 claimed = self._store.claim_job(job_id, self._now())
                 if claimed is None:
                     continue
+                control = _JobControl()
+                self._job_controls[claimed.id] = control
                 task = asyncio.create_task(
-                    self._process_job(claimed),
+                    self._process_job(claimed, control),
                     name=f"asr-gateway-job-{claimed.id}",
                 )
                 self._active_job_tasks[claimed.id] = task
@@ -209,6 +291,11 @@ class JobManager:
                     self._aborting_job_ids.discard(claimed.id)
                     if self._active_job_tasks.get(claimed.id) is task:
                         self._active_job_tasks.pop(claimed.id, None)
+                    if (
+                        control.idle
+                        and self._job_controls.get(claimed.id) is control
+                    ):
+                        self._job_controls.pop(claimed.id, None)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -256,7 +343,7 @@ class JobManager:
                     },
                 )
 
-    async def _process_job(self, job: JobRecord) -> None:
+    async def _process_job(self, job: JobRecord, control: _JobControl) -> None:
         job_id = job.id
         try:
             model = self._registry.resolve(job.model)
@@ -285,14 +372,16 @@ class JobManager:
             normalized_path = self._normalized_path_for(current, job_id)
             duration: float | None
             if normalized_path is None:
-                prepared = await self._prepare_normalized_audio(current)
+                prepared = await self._prepare_normalized_audio(current, control)
                 if prepared is None:
                     return
                 normalized_path, duration = prepared
             else:
                 duration = current.duration_seconds
                 if duration is None:
-                    duration = await self._probe_normalized(normalized_path)
+                    duration = await self._probe_normalized(
+                        normalized_path, control
+                    )
                     if not self._store.set_normalized_audio(
                         job_id, str(normalized_path), duration, self._now()
                     ):
@@ -313,6 +402,7 @@ class JobManager:
                     normalized_path,
                     parent_model,
                     duration,
+                    control,
                 )
                 if planned_chunks is None:
                     return
@@ -391,12 +481,18 @@ class JobManager:
         return None
 
     async def _prepare_normalized_audio(
-        self, job: JobRecord
+        self, job: JobRecord, control: _JobControl
     ) -> tuple[Path, float] | None:
         job_id = job.id
         work_dir = job_work_directory(self._settings.state_directory, job_id)
         normalized_path = work_dir / "normalized.wav"
         upload_path = Path(job.upload_path) if job.upload_path else None
+
+        async def run_blocking(
+            func: Callable[..., Any], *args: Any, **kwargs: Any
+        ) -> Any:
+            return await self._run_blocking(control, func, *args, **kwargs)
+
         if upload_path is None or not upload_path.is_file():
             if not normalized_path.is_file():
                 raise ApiError(
@@ -405,23 +501,34 @@ class JobManager:
                     code="invalid_audio",
                     param="file",
                 )
-            duration = await self._probe_normalized(normalized_path)
+            duration = await self._probe_normalized(normalized_path, control)
         else:
             duration = await prepare_job_audio(
                 upload_path,
                 normalized_path,
                 max_duration_seconds=self._settings.gateway.limits.max_duration_seconds,
                 param="file",
+                should_cancel=control.is_cancelled,
+                run_blocking=run_blocking,
             )
         if not self._store.set_normalized_audio(
             job_id, str(normalized_path), duration, self._now()
         ):
             return None
+        if upload_path is not None:
+            upload_path.unlink(missing_ok=True)
         return normalized_path, duration
 
-    async def _probe_normalized(self, path: Path) -> float:
+    async def _probe_normalized(
+        self, path: Path, control: _JobControl
+    ) -> float:
         try:
-            return await asyncio.to_thread(probe_duration, path)
+            return await self._run_blocking(
+                control,
+                probe_duration,
+                path,
+                should_cancel=control.is_cancelled,
+            )
         except AudioProbeError:
             raise ApiError(
                 422,
@@ -436,6 +543,7 @@ class JobManager:
         normalized_path: Path,
         model: ModelEntry,
         duration: float,
+        control: _JobControl,
     ) -> list[JobChunkRecord] | None:
         if model.path is None:
             raise ApiError(
@@ -445,12 +553,14 @@ class JobManager:
                 code="model_misconfigured",
             )
         work_dir = job_work_directory(self._settings.state_directory, job_id)
-        audio_chunks = await asyncio.to_thread(
+        audio_chunks = await self._run_blocking(
+            control,
             build_chunks,
             normalized_path,
             work_dir / "chunks",
             self._vad_detector,
             chunk_max_seconds=model.chunk_max_seconds,
+            should_cancel=control.is_cancelled,
         )
         if not audio_chunks:
             return []
