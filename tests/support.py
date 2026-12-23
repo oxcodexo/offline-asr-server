@@ -7,6 +7,7 @@ import json
 import math
 import socket
 import subprocess
+import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,7 @@ from asr_gateway.wav_io import inspect_wav
 
 API_KEY = "sk-test-key"
 INTERNAL_TOKEN = "test-internal-token"
+API_HEADERS = {"Authorization": f"Bearer {API_KEY}"}
 
 
 class WholeAudioSpeechDetector:
@@ -337,14 +339,9 @@ def block_fake_worker(url: str, *, enabled: bool = True) -> None:
 
 
 def release_fake_worker(url: str, *, count: int | None = None) -> dict[str, Any]:
-    response = httpx.post(
-        f"{url}/_control/release",
-        headers=fake_worker_headers(),
-        json={"count": count},
-        timeout=5.0,
+    result: dict[str, Any] = _fake_worker_request(
+        "POST", f"{url}/_control/release", json={"count": count}
     )
-    response.raise_for_status()
-    result: dict[str, Any] = response.json()
     return result
 
 
@@ -364,3 +361,79 @@ def fake_worker_state(url: str) -> dict[str, Any]:
 def assert_no_files(directory: Path) -> None:
     files = [path for path in directory.rglob("*") if path.is_file()]
     assert not files, f"staging files were not cleaned up: {files}"
+
+
+def post_transcription(
+    base_url: str,
+    audio: Path,
+    *,
+    request_id: str,
+    model_id: str = "fake-echo",
+    timeout: float = 15.0,
+) -> httpx.Response:
+    return httpx.post(
+        f"{base_url}/v1/audio/transcriptions",
+        headers={**API_HEADERS, "X-Request-ID": request_id},
+        files={"file": (audio.name, audio.read_bytes(), "audio/wav")},
+        data={"model": model_id},
+        timeout=timeout,
+        trust_env=False,
+    )
+
+
+def submit_job(
+    base_url: str,
+    audio: Path,
+    *,
+    model_id: str = "fake-echo",
+    timeout: float = 10.0,
+) -> httpx.Response:
+    return httpx.post(
+        f"{base_url}/v1/jobs",
+        headers=API_HEADERS,
+        files={"file": (audio.name, audio.read_bytes(), "audio/wav")},
+        data={"model": model_id},
+        timeout=timeout,
+        trust_env=False,
+    )
+
+
+def fetch_job(base_url: str, job_id: str) -> dict[str, Any]:
+    response = httpx.get(
+        f"{base_url}/v1/jobs/{job_id}",
+        headers=API_HEADERS,
+        timeout=5.0,
+        trust_env=False,
+    )
+    assert response.status_code == 200, response.text
+    return dict(response.json())
+
+
+def cancel_job(base_url: str, job_id: str) -> httpx.Response:
+    return httpx.post(
+        f"{base_url}/v1/jobs/{job_id}/cancel",
+        headers=API_HEADERS,
+        timeout=5.0,
+        trust_env=False,
+    )
+
+
+def wait_for_job_status(
+    base_url: str,
+    job_id: str,
+    status: str,
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last = fetch_job(base_url, job_id)
+        if last["status"] == status:
+            return last
+        if last["status"] in {"succeeded", "failed", "cancelled"}:
+            raise AssertionError(
+                f"job reached {last['status']!r} while waiting for {status!r}: {last}"
+            )
+        time.sleep(0.01)
+    raise AssertionError(f"job did not reach {status!r}; last state: {last}")

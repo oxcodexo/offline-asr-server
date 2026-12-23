@@ -7,9 +7,11 @@ from typing import Any
 
 import pytest
 
+from asr_gateway.manifest import ModelEntry
 from asr_gateway.scheduler import (
     ModelScheduler,
     SchedulerCancelled,
+    SchedulerRegistry,
     SyncWaitTimeout,
 )
 
@@ -333,5 +335,158 @@ def test_cancel_removes_queued_chunk_but_never_interrupts_running_chunk() -> Non
         assert await running_task == "running"
         assert order == ["running"]
         assert scheduler.snapshot()["in_flight"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_cancel_during_preparation_stops_dispatch_and_releases_slot() -> None:
+    async def scenario() -> None:
+        scheduler = ModelScheduler("m", worker_concurrency=1, queue_depth=5)
+        order: list[str] = []
+        prepare_started = asyncio.Event()
+        prepare_gate = asyncio.Event()
+        op = FakeOperation(
+            "job-preparing",
+            order=order,
+            prepare_started=prepare_started,
+            prepare_gate=prepare_gate,
+        )
+        task = asyncio.create_task(
+            scheduler.run_async_chunk("job-preparing", op)
+        )
+        await prepare_started.wait()
+        assert scheduler.snapshot()["in_flight"] == 1
+
+        scheduler.cancel_job("job-preparing")
+        with pytest.raises(SchedulerCancelled):
+            await task
+
+        assert op.prepared == 1
+        assert op.executed == 0
+        assert op.released == 1
+        assert order == []
+        snapshot = scheduler.snapshot()
+        assert snapshot["in_flight"] == 0
+        assert snapshot["queued_async_chunks"] == 0
+        assert snapshot["dispatched_total"] == 1
+
+        follow_up = FakeOperation("job-next", order=order)
+        assert await scheduler.run_async_chunk("job-next", follow_up) == "job-next"
+        assert order == ["job-next"]
+        assert scheduler.snapshot()["in_flight"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_cancel_after_dispatch_before_task_start_releases_slot() -> None:
+    async def scenario() -> None:
+        scheduler = ModelScheduler("m", worker_concurrency=1, queue_depth=5)
+        order: list[str] = []
+        op = FakeOperation("job-cancelled", order=order)
+        task = asyncio.create_task(
+            scheduler.run_async_chunk("job-cancelled", op)
+        )
+        # Let run_async_chunk queue and create the dispatch task, then run
+        # before that dispatch task's first coroutine step.
+        await asyncio.sleep(0)
+        assert scheduler.snapshot()["in_flight"] == 1
+        assert op.prepared == 0
+
+        scheduler.cancel_job("job-cancelled")
+        with pytest.raises(SchedulerCancelled):
+            await task
+
+        assert op.prepared == 0
+        assert op.executed == 0
+        assert order == []
+        snapshot = scheduler.snapshot()
+        assert snapshot["in_flight"] == 0
+        assert snapshot["queued_async_chunks"] == 0
+
+        follow_up = FakeOperation("job-next", order=order)
+        assert await scheduler.run_async_chunk("job-next", follow_up) == "job-next"
+
+    asyncio.run(scenario())
+
+
+def test_sync_execution_past_deadline_is_not_preempted() -> None:
+    async def scenario() -> None:
+        scheduler = ModelScheduler("m", worker_concurrency=1, queue_depth=5)
+        order: list[str] = []
+        started = asyncio.Event()
+        gate = asyncio.Event()
+        op = FakeOperation(
+            "sync-slow", order=order, started=started, gate=gate
+        )
+        task = asyncio.create_task(scheduler.run_sync(op, timeout=0.05))
+        await started.wait()
+        await asyncio.sleep(0.1)
+        assert not task.done()
+
+        gate.set()
+        assert await task == "sync-slow"
+        assert order == ["sync-slow"]
+        assert op.executed == 1
+        assert op.released == 1
+        snapshot = scheduler.snapshot()
+        assert snapshot["in_flight"] == 0
+        assert snapshot["sync_timeouts_total"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_registry_isolates_queue_depth_and_concurrency_per_model() -> None:
+    async def scenario() -> None:
+        models = [
+            ModelEntry(
+                id="model-a",
+                enabled=True,
+                adapter="fake",
+                worker_concurrency=1,
+            ),
+            ModelEntry(
+                id="model-b",
+                enabled=True,
+                adapter="fake",
+                worker_concurrency=2,
+            ),
+            ModelEntry(
+                id="model-disabled",
+                enabled=False,
+                adapter="fake",
+            ),
+        ]
+        registry = SchedulerRegistry(models, max_queued_jobs_per_model=1)
+        assert set(registry.snapshot()) == {"model-a", "model-b"}
+        model_a = registry.for_model("model-a")
+        model_b = registry.for_model("model-b")
+        assert model_a.worker_concurrency == 1
+        assert model_b.worker_concurrency == 2
+
+        assert model_a.reserve_async_job("a-1") is True
+        assert model_a.reserve_async_job("a-2") is False
+        assert model_b.reserve_async_job("b-1") is True
+        assert model_b.reserve_async_job("b-2") is False
+        assert model_a.snapshot()["queue_rejections_total"] == 1
+        assert model_b.snapshot()["queue_rejections_total"] == 1
+        assert registry.get("model-disabled") is None
+
+        order: list[str] = []
+        started_a = asyncio.Event()
+        gate_a = asyncio.Event()
+        op_a = FakeOperation(
+            "a", order=order, started=started_a, gate=gate_a
+        )
+        op_b = FakeOperation("b", order=order)
+        task_a = asyncio.create_task(model_a.run_sync(op_a, timeout=2.0))
+        await started_a.wait()
+        assert await model_b.run_async_chunk("b-1", op_b) == "b"
+        assert order == ["a", "b"]
+        assert model_a.snapshot()["in_flight"] == 1
+        assert model_b.snapshot()["in_flight"] == 0
+
+        gate_a.set()
+        await task_a
+        assert order == ["a", "b"]
 
     asyncio.run(scenario())

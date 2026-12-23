@@ -448,7 +448,7 @@ class WorkerManager:
         model_id = record.model.id
         async with self._lock:
             existing = self._start_tasks.get(model_id)
-            if existing is not None:
+            if existing is not None and not existing.done():
                 return existing
             record.state = "starting"
             record.last_error = None

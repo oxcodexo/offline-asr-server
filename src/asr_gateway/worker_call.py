@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Callable
 from typing import TypeVar
 
@@ -12,6 +14,8 @@ from asr_gateway.worker_client import WorkerClient
 from asr_gateway.worker_router import WorkerRouter
 
 T = TypeVar("T")
+
+logger = logging.getLogger("asr_gateway.worker_call")
 
 
 class WorkerCall:
@@ -36,10 +40,44 @@ class WorkerCall:
         self._route: WorkerRoute | None = None
 
     async def prepare(self) -> None:
-        route = await self._router.acquire(self._model, self._request_id)
+        acquire_task = asyncio.create_task(
+            self._router.acquire(self._model, self._request_id),
+            name=f"asr-worker-acquire-{self._request_id}",
+        )
+        try:
+            route = await asyncio.shield(acquire_task)
+        except asyncio.CancelledError:
+            # The supervisor may still issue a lease after the HTTP request is
+            # cancelled. Keep acquisition alive briefly so that lease can be
+            # released rather than waiting for its TTL to expire.
+            self._schedule_late_release(acquire_task)
+            raise
         self._route = route
         if self._on_route is not None:
             self._on_route(route)
+
+    def _schedule_late_release(self, acquire_task: asyncio.Task[WorkerRoute]) -> None:
+        async def release_when_acquired() -> None:
+            try:
+                route = await acquire_task
+            except (Exception, asyncio.CancelledError):
+                return
+            try:
+                await self._router.release(self._model, route, self._request_id)
+            except Exception:
+                logger.exception(
+                    "worker.late_release_failed",
+                    extra={
+                        "event": "worker.late_release_failed",
+                        "model_id": self._model.id,
+                        "request_id": self._request_id,
+                    },
+                )
+
+        asyncio.create_task(
+            release_when_acquired(),
+            name=f"asr-worker-late-release-{self._request_id}",
+        )
 
     async def execute(self) -> WorkerTranscribeResponse:
         route = self._route

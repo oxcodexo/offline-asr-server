@@ -241,12 +241,10 @@ def register_job_routes(v1: APIRouter) -> None:
                 await upload_file.close()
             if not created:
                 shutil.rmtree(work_directory, ignore_errors=True)
-            if created:
-                queue_reserved = False
+                if queue_reserved and queue_scheduler is not None:
+                    queue_scheduler.release_queued_reservation(job_id)
             if reserved:
                 manager.unprotect_pending_job(job_id)
-            if queue_reserved and queue_scheduler is not None:
-                queue_scheduler.release_queued_job(job_id)
 
     @v1.get("/jobs")
     async def list_jobs(
@@ -322,11 +320,10 @@ def register_job_routes(v1: APIRouter) -> None:
         if outcome is None:
             raise _job_not_found()
         if outcome.action == "queued_cancelled":
-            manager.notify_job_cancelled(job_id)
-            manager.release_scheduled_job(job_id)
+            manager.on_job_cancelled(job_id, queued=True)
             manager.discard_job_directory(job_id)
         elif outcome.action == "cancel_requested":
-            manager.notify_job_cancelled(job_id)
+            manager.on_job_cancelled(job_id, queued=False)
         return serialize_job(outcome.job)
 
     @v1.delete("/jobs/{job_id}", status_code=204)

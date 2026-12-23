@@ -47,6 +47,7 @@ from asr_gateway.scheduler import SchedulerRegistry, SyncWaitTimeout
 from asr_gateway.supervisor_client import (
     SupervisorClient,
     SupervisorUnavailable,
+    WorkerRoute,
     WorkerStartupFailed,
 )
 from asr_gateway.vad import SileroVoiceActivityDetector, VoiceActivityDetector
@@ -274,8 +275,8 @@ def create_app_from_settings(
                 router = get_worker_router(request)
                 request_id = get_request_id(request)
 
-                def record_worker_route(route: object) -> None:
-                    request.state.worker_id = getattr(route, "worker_id", None)
+                def record_worker_route(route: WorkerRoute) -> None:
+                    request.state.worker_id = route.worker_id
 
                 operation = WorkerCall(
                     router=router,

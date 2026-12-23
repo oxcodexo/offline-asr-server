@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 from collections import deque
 from collections.abc import Iterable
@@ -25,10 +26,6 @@ T_co = TypeVar("T_co", covariant=True)
 
 class SyncWaitTimeout(Exception):
     """A synchronous request exceeded its model wait budget."""
-
-
-class AsyncQueueFull(Exception):
-    """A model's async submission queue has no free capacity."""
 
 
 class SchedulerCancelled(Exception):
@@ -135,7 +132,7 @@ class ModelScheduler:
         if not self.has_active_capacity(job_id):
             return False
         if job_id not in self._active_jobs:
-            self._grant_active(job_id)
+            self._activate_job(job_id)
         return True
 
     async def acquire_active_job(self, job_id: str) -> None:
@@ -146,7 +143,7 @@ class ModelScheduler:
         if job_id in self._active_jobs:
             return
         if not self._active_waiters and len(self._active_jobs) < self.worker_concurrency:
-            self._grant_active(job_id)
+            self._activate_job(job_id)
             return
         waiter = _JobWaiter(job_id=job_id, future=asyncio.get_running_loop().create_future())
         self._active_waiters.append(waiter)
@@ -162,7 +159,9 @@ class ModelScheduler:
         self._active_jobs.discard(job_id)
         self._grant_waiting_jobs()
 
-    def release_queued_job(self, job_id: str) -> None:
+    def release_queued_reservation(self, job_id: str) -> None:
+        """Drop queue-depth accounting for a submission that never persisted."""
+
         self._queued_jobs.discard(job_id)
 
     def release_job(self, job_id: str) -> None:
@@ -204,7 +203,7 @@ class ModelScheduler:
         with contextlib.suppress(ValueError):
             self._active_waiters.remove(waiter)
 
-    def _grant_active(self, job_id: str) -> None:
+    def _activate_job(self, job_id: str) -> None:
         self._queued_jobs.discard(job_id)
         self._active_jobs.add(job_id)
 
@@ -213,7 +212,7 @@ class ModelScheduler:
             waiter = self._active_waiters.popleft()
             if waiter.future.done():
                 continue
-            self._grant_active(waiter.job_id)
+            self._activate_job(waiter.job_id)
             waiter.future.set_result(None)
 
     # -- scheduled calls ----------------------------------------------------
@@ -275,6 +274,9 @@ class ModelScheduler:
             entry.task = task
             self._dispatch_tasks.add(task)
             self._entries_by_task[task] = entry
+            task.add_done_callback(
+                functools.partial(self._dispatch_finished, entry)
+            )
 
     def _next_waiter(self) -> _Entry[Any] | None:
         while self._sync_waiters:
@@ -289,9 +291,7 @@ class ModelScheduler:
 
     async def _run_entry(self, entry: _Entry[Any]) -> None:
         operation = entry.operation
-        should_release = False
         try:
-            should_release = True
             if entry.kind == "sync":
                 assert entry.deadline is not None
                 try:
@@ -323,31 +323,46 @@ class ModelScheduler:
                 entry.future.set_exception(exc)
         finally:
             try:
-                if should_release:
-                    try:
-                        await operation.release()
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        logger.exception(
-                            "scheduler.release_failed",
-                            extra={
-                                "event": "scheduler.release_failed",
-                                "model_id": self.model_id,
-                            },
-                        )
+                await operation.release()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "scheduler.release_failed",
+                    extra={
+                        "event": "scheduler.release_failed",
+                        "model_id": self.model_id,
+                    },
+                )
             finally:
-                entry.state = "done"
-                if entry.timer is not None:
-                    entry.timer.cancel()
-                    entry.timer = None
-                self._in_flight -= 1
                 current_task = asyncio.current_task()
                 if current_task is not None:
-                    self._dispatch_tasks.discard(current_task)
-                    self._entries_by_task.pop(current_task, None)
-                self._compact_done_waiters()
-                self._drain()
+                    self._finish_entry(entry, current_task)
+
+    def _dispatch_finished(
+        self, entry: _Entry[Any], task: asyncio.Task[None]
+    ) -> None:
+        """Release scheduling state even if cancellation beat task startup."""
+
+        if not entry.future.done():
+            if entry.cancelled:
+                entry.future.set_exception(SchedulerCancelled())
+            else:
+                entry.future.cancel()
+        self._finish_entry(entry, task)
+
+    def _finish_entry(self, entry: _Entry[Any], task: asyncio.Task[None]) -> None:
+        if entry.state == "done":
+            return
+        entry.state = "done"
+        if entry.timer is not None:
+            entry.timer.cancel()
+            entry.timer = None
+        self._in_flight -= 1
+        self._dispatch_tasks.discard(task)
+        self._entries_by_task.pop(task, None)
+        self._compact_done_waiters()
+        self._drain()
 
     def _expire_sync_entry(self, entry: _Entry[Any]) -> None:
         entry.timer = None
@@ -389,7 +404,10 @@ class ModelScheduler:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-        if not entry.future.done():
+        if entry.future.done():
+            if not entry.future.cancelled():
+                entry.future.exception()
+        else:
             entry.future.cancel()
 
     async def close(self) -> None:
@@ -477,7 +495,6 @@ class SchedulerRegistry:
 
 
 __all__ = [
-    "AsyncQueueFull",
     "ModelScheduler",
     "ScheduledOperation",
     "SchedulerCancelled",

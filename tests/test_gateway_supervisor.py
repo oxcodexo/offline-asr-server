@@ -30,17 +30,20 @@ from tests.supervisor_support import (
     write_supervisor_files,
 )
 from tests.support import (
+    API_HEADERS,
     API_KEY,
     INTERNAL_TOKEN,
     WholeAudioSpeechDetector,
+    assert_no_files,
     control_fake_worker,
     fake_worker_state,
+    fetch_job,
     free_port,
     generate_audio,
+    post_transcription,
+    submit_job,
     write_gateway_files,
 )
-
-AUTH_HEADERS = {"Authorization": f"Bearer {API_KEY}"}
 
 
 def write_supervised_gateway_files(
@@ -139,55 +142,10 @@ def build_transcription_request(
     audio: Path, *, request_id: str
 ) -> dict[str, object]:
     return {
-        "headers": {**AUTH_HEADERS, "X-Request-ID": request_id},
+        "headers": {**API_HEADERS, "X-Request-ID": request_id},
         "files": {"file": (audio.name, audio.read_bytes(), "audio/wav")},
         "data": {"model": "fake-echo"},
     }
-
-
-def post_transcription(
-    base_url: str,
-    audio: Path,
-    *,
-    request_id: str,
-    timeout: float = 10.0,
-) -> httpx.Response:
-    request = build_transcription_request(audio, request_id=request_id)
-    return httpx.post(
-        f"{base_url}/v1/audio/transcriptions",
-        headers=request["headers"],  # type: ignore[arg-type]
-        files=request["files"],  # type: ignore[arg-type]
-        data=request["data"],  # type: ignore[arg-type]
-        timeout=timeout,
-        trust_env=False,
-    )
-
-
-def post_job(
-    base_url: str,
-    audio: Path,
-    *,
-    timeout: float = 10.0,
-) -> httpx.Response:
-    return httpx.post(
-        f"{base_url}/v1/jobs",
-        headers=AUTH_HEADERS,
-        files={"file": (audio.name, audio.read_bytes(), "audio/wav")},
-        data={"model": "fake-echo"},
-        timeout=timeout,
-        trust_env=False,
-    )
-
-
-def get_job(base_url: str, job_id: str) -> dict[str, Any]:
-    response = httpx.get(
-        f"{base_url}/v1/jobs/{job_id}",
-        headers=AUTH_HEADERS,
-        timeout=5.0,
-        trust_env=False,
-    )
-    assert response.status_code == 200, response.text
-    return dict(response.json())
 
 
 def test_gateway_queues_concurrent_requests_through_supervisor_cold_start(
@@ -259,6 +217,15 @@ def test_gateway_sync_wait_timeout_covers_cold_start_without_cancelling_startup(
                 "sync_max_wait_seconds": 0.15,
             },
         ) as (gateway_url, _ops_url):
+            first_job = submit_job(gateway_url, audio)
+            assert first_job.status_code == 202, first_job.text
+            job_id = first_job.json()["id"]
+            wait_until(
+                lambda: supervisor_app.state.manager.status("fake-echo").state
+                == "starting",
+                message="async job did not trigger the shared cold startup",
+            )
+
             started = time.monotonic()
             timed_out = post_transcription(
                 gateway_url, audio, request_id="cold-start-timeout"
@@ -271,6 +238,7 @@ def test_gateway_sync_wait_timeout_covers_cold_start_without_cancelling_startup(
             assert error["type"] == "server_error"
             assert error["code"] == "sync_wait_timeout"
             assert "fake-echo" in error["message"]
+            assert_no_files(tmp_path / "gateway" / "state" / "requests")
             assert fake_worker_state(worker_url)["request_count"] == 0
 
             deadline = time.monotonic() + 5.0
@@ -282,12 +250,24 @@ def test_gateway_sync_wait_timeout_covers_cold_start_without_cancelling_startup(
                 raise AssertionError("shared cold startup did not finish")
 
             assert len(docker.specs_for_model("fake-echo")) == 1
+            wait_until(
+                lambda: fetch_job(gateway_url, job_id)["status"] == "succeeded",
+                timeout=10.0,
+                message="async job sharing the cold startup did not finish",
+            )
             recovered = post_transcription(
                 gateway_url, audio, request_id="cold-start-recovered"
             )
             assert recovered.status_code == 200, recovered.text
-            assert fake_worker_state(worker_url)["request_count"] == 1
+            assert fake_worker_state(worker_url)["request_count"] == 2
             assert len(docker.specs_for_model("fake-echo")) == 1
+            wait_until(
+                lambda: supervisor_app.state.manager.status(
+                    "fake-echo"
+                ).active_leases
+                == 0,
+                message="timed-out request leaked a supervisor worker lease",
+            )
     finally:
         control_fake_worker(worker_url, health_failing=False, health_fail_count=0)
 
@@ -314,20 +294,20 @@ def test_async_job_queue_is_bounded_during_cold_start_and_recovers(
                 "max_queued_jobs_per_model": 1,
             },
         ) as (gateway_url, _ops_url):
-            first = post_job(gateway_url, audio)
+            first = submit_job(gateway_url, audio)
             assert first.status_code == 202, first.text
             first_id = first.json()["id"]
             wait_until(
-                lambda: get_job(gateway_url, first_id)["status"] == "running",
+                lambda: fetch_job(gateway_url, first_id)["status"] == "running",
                 message="first job did not become active during cold start",
             )
 
-            second = post_job(gateway_url, audio)
+            second = submit_job(gateway_url, audio)
             assert second.status_code == 202, second.text
             second_id = second.json()["id"]
             assert second.json()["status"] == "queued"
 
-            rejected = post_job(gateway_url, audio)
+            rejected = submit_job(gateway_url, audio)
             assert rejected.status_code == 503
             assert rejected.headers["retry-after"] == "5"
             assert rejected.json()["error"]["code"] == "queue_full"
@@ -337,8 +317,8 @@ def test_async_job_queue_is_bounded_during_cold_start_and_recovers(
             )
             wait_until(
                 lambda: (
-                    get_job(gateway_url, first_id)["status"] == "succeeded"
-                    and get_job(gateway_url, second_id)["status"] == "succeeded"
+                    fetch_job(gateway_url, first_id)["status"] == "succeeded"
+                    and fetch_job(gateway_url, second_id)["status"] == "succeeded"
                 ),
                 timeout=10.0,
                 message="queued cold-start jobs did not recover",

@@ -8,7 +8,7 @@ import functools
 import logging
 import shutil
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -161,7 +161,9 @@ class JobManager:
 
         task = self._active_job_tasks.get(job_id)
         control = self._job_controls.get(job_id)
-        self._cancel_scheduled_job(job_id)
+        scheduler = self._scheduler_for_job(job_id)
+        if scheduler is not None:
+            scheduler.cancel_job(job_id)
         if control is not None:
             control.cancel()
         if task is not None and not task.done():
@@ -172,23 +174,18 @@ class JobManager:
             await control.wait_idle()
             if self._job_controls.get(job_id) is control:
                 self._job_controls.pop(job_id, None)
-        self.release_scheduled_job(job_id)
-
-    def notify_job_cancelled(self, job_id: str) -> None:
-        """Wake queued/preparing work so a cancelled job stops before dispatch."""
-
-        self._cancel_scheduled_job(job_id)
-        self._wake.set()
-
-    def release_scheduled_job(self, job_id: str) -> None:
-        scheduler = self._scheduler_for_job(job_id)
         if scheduler is not None:
             scheduler.release_job(job_id)
 
-    def _cancel_scheduled_job(self, job_id: str) -> None:
+    def on_job_cancelled(self, job_id: str, *, queued: bool) -> None:
+        """Stop scheduled work for a cancelled job and release queued capacity."""
+
         scheduler = self._scheduler_for_job(job_id)
         if scheduler is not None:
             scheduler.cancel_job(job_id)
+            if queued:
+                scheduler.release_job(job_id)
+        self._wake.set()
 
     def _scheduler_for_job(self, job_id: str) -> ModelScheduler | None:
         if not self._store.exists():
@@ -306,14 +303,11 @@ class JobManager:
         while not self._stopping:
             try:
                 launched = False
-                queued = self._queued_job_ids()
-                for job_id in queued:
+                for job_id, record, model_scheduler in self._queued_candidates():
                     if self._stopping:
                         break
-                    record = self._store.get_job(job_id)
                     if record is None:
                         continue
-                    model_scheduler = self._schedulers.get(record.model)
                     if model_scheduler is not None and not model_scheduler.try_acquire_active_job(
                         job_id
                     ):
@@ -350,19 +344,24 @@ class JobManager:
                 await asyncio.sleep(0.1)
 
     def _has_claimable_queued_job(self) -> bool:
-        for job_id in self._queued_job_ids():
-            record = self._store.get_job(job_id)
-            if record is None:
+        for job_id, record, scheduler in self._queued_candidates():
+            if record is None or scheduler is None:
                 return True
-            scheduler = self._schedulers.get(record.model)
-            if scheduler is None or scheduler.has_active_capacity(job_id):
+            if scheduler.has_active_capacity(job_id):
                 return True
         return False
 
-    def _queued_job_ids(self) -> list[str]:
+    def _queued_candidates(
+        self,
+    ) -> Iterator[tuple[str, JobRecord | None, ModelScheduler | None]]:
         if not self._store.exists():
-            return []
-        return self._store.queued_job_ids()
+            return
+        for job_id in self._store.queued_job_ids():
+            record = self._store.get_job(job_id)
+            scheduler = (
+                self._schedulers.get(record.model) if record is not None else None
+            )
+            yield job_id, record, scheduler
 
     async def _run_job_task(self, job: JobRecord, control: _JobControl) -> None:
         try:
@@ -378,8 +377,7 @@ class JobManager:
         task: asyncio.Task[None],
         control: _JobControl,
     ) -> None:
-        with contextlib.suppress(asyncio.CancelledError):
-            task.exception()
+        _consume_task_result(task)
         if self._active_job_tasks.get(job_id) is task:
             self._active_job_tasks.pop(job_id, None)
         if control.idle and self._job_controls.get(job_id) is control:
