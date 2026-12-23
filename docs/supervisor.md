@@ -3,8 +3,10 @@
 The deployment has two long-running Compose services and dynamically managed
 per-model worker containers:
 
-- **gateway** — public OpenAI-compatible API on `:8080`, plus an ops listener
-  on host `127.0.0.1:9090` (`/healthz`, `/readyz`). It never has Docker access.
+- **gateway** — public OpenAI-compatible API on `:8080` (including the
+  `/v1/admin` API when an admin key is configured), plus an ops listener on
+  host `127.0.0.1:9090` (`/healthz`, `/readyz`, `/metrics`). It never has
+  Docker access.
 - **supervisor** — private control plane on the internal network (`:9100`).
   It is the only service with `/var/run/docker.sock` and creates/starts/stops
   one worker container per enabled model.
@@ -29,7 +31,8 @@ Files:
 - `config/supervisor.example.toml` — lifecycle settings and pinned image
   allowlist.
 - `config/models.example.toml` — model manifest (all templates disabled).
-- `config/secrets.example.toml` — API keys and shared internal token.
+- `config/secrets.example.toml` — API keys, optional `[admin]` key, and shared
+  internal token.
 
 Host paths are intentionally identical inside and outside containers because
 the supervisor asks the host Docker daemon to bind-mount model snapshots and
@@ -117,7 +120,12 @@ or removed.
 ## Lifecycle behavior
 
 - **Preload:** models with `preload = true` are started when the supervisor
-  starts and are never removed by idle TTL.
+  starts and are never removed by idle TTL. Operators can also preload a
+  stopped model or unload a running one through the admin API; both actions are
+  idempotent and go through the supervisor.
+- **Busy unload:** unloading a worker with active leases transitions it to
+  `stopping`, waits for in-flight work to drain, then removes the container so
+  active requests are not lost.
 - **Lazy start:** models with `preload = false` start on the first ensure
   request. Concurrent requests for the same stopped model coalesce onto one
   container startup.
@@ -149,6 +157,8 @@ The supervisor private API (reachable only on `asr_internal`, no host port):
 | `POST` | `/v1/workers/{model_id}/ensure` | Ensure running, return internal address + lease |
 | `POST` | `/v1/workers/{model_id}/release` | Release a request lease |
 | `POST` | `/v1/workers/{model_id}/stop` | Stop and remove a worker |
+| `POST` | `/v1/workers/{model_id}/preload` | Idempotently start a worker without a lease |
+| `POST` | `/v1/workers/{model_id}/unload` | Drain leases then stop and remove a worker |
 
 All `/v1/workers...` endpoints require `Authorization: Bearer <internal token>`
 from the shared secrets file. Unknown or disabled model IDs return 404; invalid
@@ -170,20 +180,54 @@ the gateway returns `503` with `Retry-After` and a clear error code/message.
 The gateway ops listener exposes:
 
 - `GET /healthz` — `200 {"status":"ok"}` while the process is alive.
-- `GET /readyz` — checks the writable state directory and supervisor
-  control-plane readiness; returns `503` with `status: degraded` when the
-  supervisor is unreachable or reports unhealthy models.
+- `GET /readyz` — checks the writable state directory, SQLite job database,
+  enabled model manifest, and supervisor control-plane readiness; returns `503`
+  with `status: degraded` and per-check details when any check fails.
+- `GET /metrics` — unauthenticated Prometheus text format metrics: HTTP request
+  counts and latency by endpoint/model/status, queue depth and in-flight calls
+  per model and class, async job counts by state, worker states, cold-start
+  counts/durations, processed chunks, retries, and failure counters. Labels are
+  bounded to model IDs, states, classes, endpoints, and status codes — never
+  API keys, job IDs, or request IDs.
+
+Ops routes are served only by the separate `[ops]` listener, never on the
+public API listener. Compose healthchecks target the supervisor `/readyz` and
+gateway ops `/readyz` endpoints; the ops port is published only on
+`127.0.0.1`.
 
 Without `[supervisor]`, the gateway retains legacy static `model.worker_url`
 routing for local development.
 
+## Admin API
+
+Admin routes live under `/v1/admin` on the public gateway listener and require
+the separate `[admin]` key from the secrets file via
+`Authorization: Bearer <admin-key>`. If no admin key is configured, admin
+routes return `404`. Regular API keys receive `403`, and missing or invalid
+admin credentials receive `401`. Admin keys are never logged.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/v1/admin/models` (alias `/v1/admin/workers`, `/v1/admin/state`) | Per-model worker state, queue depth by class, and in-flight counts |
+| `GET` | `/v1/admin/models/{model_id}` (alias `/v1/admin/workers/{model_id}`) | Single model state |
+| `POST` | `/v1/admin/models/{model_id}/preload` | Idempotent worker preload (worker alias supported) |
+| `POST` | `/v1/admin/models/{model_id}/unload` | Idempotent drain-and-unload |
+| `GET` | `/v1/admin/jobs` | Paginated all-keys job listing with owner, status, and model filters and result/error summaries (no raw transcripts) |
+| `GET` | `/v1/admin/errors` | Bounded in-memory recent errors with code, message, model, job ID, request ID, and timestamp |
+
+Preload/unload return `503` with `Retry-After` when the supervisor is
+unavailable or startup fails.
+
 ## Structured logs
 
-Gateway, supervisor, and worker logs are JSON lines on stdout. Request
-correlation uses the propagated `X-Request-ID`; records include `request_id`,
-`model_id`, `worker_id` (where a worker is known), `event`, `component`, and
-timing/status fields. Secrets, API keys, the internal token, audio bytes, and
-transcript text are not logged by default.
+Gateway, supervisor, and worker logs are JSON lines on stdout with `timestamp`,
+`level`, `component`, `message`/`event`, `request_id`, relevant `model_id`,
+`job_id`, and `worker_id` fields, `status_code`, duration fields, and
+`error_code` where applicable. The gateway generates a request ID when a client
+does not supply `X-Request-ID` and propagates it to supervisor and worker
+calls; every response includes `X-Request-ID`. API key labels (not values),
+internal tokens, audio bytes, and transcript text are redacted or omitted by
+default.
 
 ## Docker-host verification
 

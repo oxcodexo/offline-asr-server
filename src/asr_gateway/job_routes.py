@@ -120,6 +120,7 @@ def register_job_routes(v1: APIRouter) -> None:
         schedulers = get_schedulers(request)
         upload_file: UploadFile | None = None
         job_id = uuid.uuid4().hex
+        request.state.job_id = job_id
         work_directory = job_work_directory(settings.state_directory, job_id)
         reserved = False
         queue_reserved = False
@@ -233,6 +234,7 @@ def register_job_routes(v1: APIRouter) -> None:
                     "job_id": job_id,
                     "model_id": resolved_model.id,
                     "api_key_label": principal.label,
+                    "request_id": request.state.request_id,
                 },
             )
             return JSONResponse(status_code=202, content=serialize_job(record))
@@ -298,6 +300,7 @@ def register_job_routes(v1: APIRouter) -> None:
         request: Request,
         principal: Annotated[ApiPrincipal, Depends(require_api_key)],
     ) -> dict[str, Any]:
+        request.state.job_id = job_id
         record = get_job_store(request).get_job_for_owner(job_id, principal.label)
         if record is None:
             raise _job_not_found()
@@ -309,6 +312,7 @@ def register_job_routes(v1: APIRouter) -> None:
         request: Request,
         principal: Annotated[ApiPrincipal, Depends(require_api_key)],
     ) -> dict[str, Any]:
+        request.state.job_id = job_id
         settings = get_settings(request)
         manager = get_job_manager(request)
         outcome = get_job_store(request).cancel_job(
@@ -332,6 +336,7 @@ def register_job_routes(v1: APIRouter) -> None:
         request: Request,
         principal: Annotated[ApiPrincipal, Depends(require_api_key)],
     ) -> Response:
+        request.state.job_id = job_id
         manager = get_job_manager(request)
         store = get_job_store(request)
         record = store.get_job_for_owner(job_id, principal.label)

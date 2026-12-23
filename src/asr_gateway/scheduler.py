@@ -74,6 +74,8 @@ class ModelScheduler:
     _sync_waiters: deque[_Entry[Any]] = field(default_factory=deque, repr=False)
     _async_waiters: deque[_Entry[Any]] = field(default_factory=deque, repr=False)
     _in_flight: int = 0
+    _in_flight_sync: int = 0
+    _in_flight_async: int = 0
     _dispatch_tasks: set[asyncio.Task[None]] = field(default_factory=set, repr=False)
     _entries_by_task: dict[asyncio.Task[None], _Entry[Any]] = field(
         default_factory=dict, repr=False
@@ -267,6 +269,10 @@ class ModelScheduler:
                 entry.timer.cancel()
                 entry.timer = None
             self._in_flight += 1
+            if entry.kind == "sync":
+                self._in_flight_sync += 1
+            else:
+                self._in_flight_async += 1
             self._dispatched_total += 1
             task = asyncio.create_task(
                 self._run_entry(entry), name=f"asr-scheduler-{self.model_id}"
@@ -359,6 +365,10 @@ class ModelScheduler:
             entry.timer.cancel()
             entry.timer = None
         self._in_flight -= 1
+        if entry.kind == "sync":
+            self._in_flight_sync -= 1
+        else:
+            self._in_flight_async -= 1
         self._dispatch_tasks.discard(task)
         self._entries_by_task.pop(task, None)
         self._compact_done_waiters()
@@ -453,6 +463,8 @@ class ModelScheduler:
             "queued_async_jobs": len(self._queued_jobs),
             "active_async_jobs": len(self._active_jobs),
             "in_flight": self._in_flight,
+            "in_flight_sync": self._in_flight_sync,
+            "in_flight_async": self._in_flight_async,
             "dispatched_total": self._dispatched_total,
             "sync_timeouts_total": self._sync_timeouts_total,
             "queue_rejections_total": self._queue_rejections_total,

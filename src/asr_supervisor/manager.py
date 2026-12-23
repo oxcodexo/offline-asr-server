@@ -227,11 +227,84 @@ class WorkerManager:
                 record.last_used_at = self._clock()
             return len(record.leases)
 
+    async def preload_worker(
+        self, reference: str, *, request_id: str | None = None
+    ) -> SupervisorWorkerStatus:
+        """Start a stopped/unhealthy model without taking a request lease."""
+
+        record = self._resolve(reference)
+        model_id = record.model.id
+        while True:
+            wait_task: asyncio.Task[None] | None = None
+            async with self._lock:
+                if self._shutting_down:
+                    raise WorkerStartupError(
+                        model_id,
+                        "supervisor is shutting down",
+                        code="supervisor_shutting_down",
+                    )
+                if record.state == "running" and record.address is not None:
+                    return self._status(record)
+                if record.state == "stopping":
+                    wait_task = self._stop_tasks.get(model_id)
+                    if wait_task is None:
+                        record.state = "stopped"
+                        record.container_id = None
+                        record.address = None
+                else:
+                    wait_task = self._start_tasks.get(model_id)
+                    if wait_task is None:
+                        record.state = "starting"
+                        record.last_error = None
+                        wait_task = self._create_start_task(
+                            record, request_id=request_id, reason="admin_preload"
+                        )
+            if wait_task is None:
+                await asyncio.sleep(0)
+                continue
+            try:
+                await asyncio.shield(wait_task)
+            except asyncio.CancelledError:
+                if wait_task.cancelled():
+                    if record.state in {"stopping", "stopped"}:
+                        await asyncio.sleep(0)
+                        continue
+                    raise WorkerStartupError(
+                        model_id, "worker startup was cancelled"
+                    ) from None
+                raise
+
     async def stop_worker(
         self, reference: str, *, request_id: str | None = None
     ) -> SupervisorWorkerStatus:
+        return await self._stop_worker(reference, request_id=request_id, reason="request")
+
+    async def unload_worker(
+        self, reference: str, *, request_id: str | None = None
+    ) -> SupervisorWorkerStatus:
+        return await self._stop_worker(reference, request_id=request_id, reason="unload")
+
+    async def _stop_worker(
+        self,
+        reference: str,
+        *,
+        request_id: str | None,
+        reason: str,
+    ) -> SupervisorWorkerStatus:
         record = self._resolve(reference)
-        stop_task = await self._schedule_stop(record, request_id=request_id, reason="request")
+        model_id = record.model.id
+        async with self._lock:
+            if (
+                record.state == "stopped"
+                and model_id not in self._start_tasks
+                and model_id not in self._stop_tasks
+                and record.container_id is None
+                and not record.leases
+            ):
+                return self._status(record)
+        stop_task = await self._schedule_stop(
+            record, request_id=request_id, reason=reason
+        )
         try:
             await asyncio.shield(stop_task)
         except asyncio.CancelledError:
@@ -623,10 +696,12 @@ class WorkerManager:
         self, record: _WorkerRecord, *, request_id: str | None, reason: str
     ) -> None:
         model_id = record.model.id
+        started_at = self._clock()
         start_task = self._start_tasks.get(model_id)
         if start_task is not None and not start_task.done():
             start_task.cancel()
             await asyncio.gather(start_task, return_exceptions=True)
+        await self._drain_leases(record, request_id=request_id, reason=reason)
         await self._remove_model_containers(record, reason=reason)
         async with self._lock:
             record.state = "stopped"
@@ -637,6 +712,7 @@ class WorkerManager:
             record.leases.clear()
             record.last_used_at = None
             record.started_at = None
+        duration_ms = round((self._clock() - started_at) * 1000, 3)
         logger.info(
             "worker.container.stopped",
             extra={
@@ -646,8 +722,44 @@ class WorkerManager:
                 "model_id": model_id,
                 "request_id": request_id,
                 "reason": reason,
+                "duration_ms": duration_ms,
             },
         )
+
+    async def _drain_leases(
+        self, record: _WorkerRecord, *, request_id: str | None, reason: str
+    ) -> None:
+        """Wait for active request leases to finish before removing a worker."""
+
+        announced = False
+        while True:
+            async with self._lock:
+                now = self._clock()
+                expired = [
+                    lease_id
+                    for lease_id, expires_at in record.leases.items()
+                    if expires_at <= now
+                ]
+                for lease_id in expired:
+                    record.leases.pop(lease_id, None)
+                remaining = len(record.leases)
+            if remaining == 0:
+                return
+            if not announced:
+                announced = True
+                logger.info(
+                    "worker.unload.waiting",
+                    extra={
+                        "event": "worker.unload.waiting",
+                        "component": COMPONENT,
+                        "worker_id": record.worker_id,
+                        "model_id": record.model.id,
+                        "request_id": request_id,
+                        "reason": reason,
+                        "active_leases": remaining,
+                    },
+                )
+            await self._sleep(0.01)
 
     # -- Docker cleanup helpers -------------------------------------------
 

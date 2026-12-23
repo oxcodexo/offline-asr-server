@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Protocol
 
+from asr_contracts.supervisor import SupervisorWorkerStatus
 from asr_gateway.manifest import ModelEntry
 from asr_gateway.supervisor_client import (
     ControlPlaneHealth,
@@ -24,10 +25,23 @@ class WorkerRouter(Protocol):
 
     async def control_plane_readiness(self) -> ControlPlaneHealth: ...
 
+    async def list_workers(
+        self, request_id: str | None = None
+    ) -> list[SupervisorWorkerStatus]: ...
+
+    async def preload_worker(
+        self, model: ModelEntry, request_id: str | None = None
+    ) -> SupervisorWorkerStatus: ...
+
+    async def unload_worker(
+        self, model: ModelEntry, request_id: str | None = None
+    ) -> SupervisorWorkerStatus: ...
+
 
 class SupervisorWorkerRouter:
     def __init__(self, client: SupervisorClient) -> None:
         self._client = client
+        self.gateway_state: object | None = None
 
     async def acquire(self, model: ModelEntry, request_id: str) -> WorkerRoute:
         return await self._client.ensure_worker(model.id, request_id)
@@ -51,9 +65,27 @@ class SupervisorWorkerRouter:
     async def control_plane_readiness(self) -> ControlPlaneHealth:
         return await self._client.readiness()
 
+    async def list_workers(
+        self, request_id: str | None = None
+    ) -> list[SupervisorWorkerStatus]:
+        return await self._client.list_workers(request_id=request_id)
+
+    async def preload_worker(
+        self, model: ModelEntry, request_id: str | None = None
+    ) -> SupervisorWorkerStatus:
+        return await self._client.preload_worker(model.id, request_id=request_id)
+
+    async def unload_worker(
+        self, model: ModelEntry, request_id: str | None = None
+    ) -> SupervisorWorkerStatus:
+        return await self._client.unload_worker(model.id, request_id=request_id)
+
 
 class StaticWorkerRouter:
     """Legacy direct-URL routing used when no supervisor is configured."""
+
+    def __init__(self) -> None:
+        self.gateway_state: object | None = None
 
     async def acquire(self, model: ModelEntry, request_id: str) -> WorkerRoute:
         if model.worker_url is None:
@@ -74,6 +106,27 @@ class StaticWorkerRouter:
 
     async def control_plane_readiness(self) -> ControlPlaneHealth:
         return ControlPlaneHealth(ready=True, detail="supervisor not configured")
+
+    async def list_workers(
+        self, request_id: str | None = None
+    ) -> list[SupervisorWorkerStatus]:
+        return []
+
+    async def preload_worker(
+        self, model: ModelEntry, request_id: str | None = None
+    ) -> SupervisorWorkerStatus:
+        raise WorkerStartupFailed(
+            "the supervisor is not configured; start the model through a request",
+            code="worker_unavailable",
+        )
+
+    async def unload_worker(
+        self, model: ModelEntry, request_id: str | None = None
+    ) -> SupervisorWorkerStatus:
+        raise WorkerStartupFailed(
+            "the supervisor is not configured; workers are managed externally",
+            code="worker_unavailable",
+        )
 
 
 __all__ = [

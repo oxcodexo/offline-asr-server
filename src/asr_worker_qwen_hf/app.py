@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ from asr_contracts import (
     WorkerTranscribeResponse,
 )
 from asr_contracts.http import http_error_code, parse_bearer_token
+from asr_logging import register_secret
 from asr_worker_qwen_hf.adapters import create_adapter
 from asr_worker_qwen_hf.audio import decode_chunk_wav
 from asr_worker_qwen_hf.config import WorkerConfig
@@ -45,8 +48,15 @@ from asr_worker_qwen_hf.snapshot import validate_snapshot
 WORKER_NAME = "qwen-hf"
 WORKER_VERSION = "0.1.0"
 COMPONENT = "worker-qwen-hf"
+REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 logger = logging.getLogger("asr_worker_qwen_hf")
+
+
+def _request_id(value: object) -> str | None:
+    if isinstance(value, str) and REQUEST_ID_PATTERN.fullmatch(value):
+        return value
+    return None
 
 
 def _error_response(exc: WorkerError) -> JSONResponse:
@@ -83,6 +93,7 @@ def create_worker_app(
 ) -> FastAPI:
     """Validate/load the selected snapshot, then build the worker HTTP app."""
 
+    register_secret(config.internal_token)
     configure_offline_environment()
     worker_runtime = runtime if runtime is not None else TransformersQwenRuntime()
 
@@ -177,8 +188,8 @@ def create_worker_app(
     ) -> JSONResponse:
         body = getattr(exc, "body", None)
         if isinstance(body, dict):
-            body_request_id = body.get("request_id")
-            if isinstance(body_request_id, str) and body_request_id:
+            body_request_id = _request_id(body.get("request_id"))
+            if body_request_id is not None:
                 request.state.request_id = body_request_id
         error = InvalidRequestError("invalid transcription request shape")
         request.state.error_code = error.code
@@ -210,12 +221,14 @@ def create_worker_app(
         request: Request, call_next: Any
     ) -> Any:
         started = time.perf_counter()
-        request.state.request_id = request.headers.get("x-request-id")
+        request.state.request_id = _request_id(
+            request.headers.get("x-request-id")
+        ) or uuid.uuid4().hex
         request_context: dict[str, Any] = {
             "component": COMPONENT,
             "worker_id": config.worker_id,
             "model_id": getattr(request.state, "model_id", config.model_id),
-            "request_id": getattr(request.state, "request_id", None),
+            "request_id": request.state.request_id,
             "method": request.method,
             "path": request.url.path,
         }
@@ -223,11 +236,12 @@ def create_worker_app(
             response = await call_next(request)
         except Exception:
             duration_ms = round((time.perf_counter() - started) * 1000, 3)
+            request_id = getattr(request.state, "request_id", None)
             logger.error(
                 "worker request failed",
                 extra={
                     **request_context,
-                    "request_id": getattr(request.state, "request_id", None),
+                    "request_id": request_id,
                     "event": "request.failed",
                     "status_code": 500,
                     "duration_ms": duration_ms,
@@ -238,10 +252,12 @@ def create_worker_app(
 
         duration_ms = round((time.perf_counter() - started) * 1000, 3)
         status_code = int(response.status_code)
+        request_id = getattr(request.state, "request_id", None)
+        response.headers["X-Request-ID"] = request_id or ""
         event = "request.completed" if status_code < 400 else "request.failed"
         extra: dict[str, Any] = {
             **request_context,
-            "request_id": getattr(request.state, "request_id", None),
+            "request_id": request_id,
             "event": event,
             "status_code": status_code,
             "duration_ms": duration_ms,
@@ -292,7 +308,9 @@ def create_worker_app(
     async def transcribe(
         body: WorkerTranscribeRequest, request: Request
     ) -> WorkerTranscribeResponse:
-        request.state.request_id = body.request_id
+        request.state.request_id = _request_id(body.request_id) or getattr(
+            request.state, "request_id", uuid.uuid4().hex
+        )
         if body.model.id != config.model_id:
             raise ModelMismatchError(
                 "model.id does not match the model loaded by this worker."

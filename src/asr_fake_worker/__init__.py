@@ -11,6 +11,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hmac
+import logging
+import os
+import re
+import time
+import uuid
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,12 +39,24 @@ from asr_contracts import (
     WorkerTranscribeResponse,
 )
 from asr_contracts.http import http_error_code, parse_bearer_token
+from asr_fake_worker.logging_setup import configure_logging
+from asr_logging import register_secret
 
 WORKER_VERSION = "0.1.0"
 WORKER_NAME = "fake"
+COMPONENT = "worker-fake"
+REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 DEFAULT_DELAY_SECONDS = 0.0
 DEFAULT_FAILURE_STATUS = 500
 DEFAULT_FAILURE_MESSAGE = "fake worker injected failure"
+
+logger = logging.getLogger("asr_fake_worker")
+
+
+def _request_id(value: object) -> str | None:
+    if isinstance(value, str) and REQUEST_ID_PATTERN.fullmatch(value):
+        return value
+    return None
 
 
 class WorkerHttpError(Exception):
@@ -219,9 +236,13 @@ def _validate_request(body: WorkerTranscribeRequest) -> None:
         _check_chunk(chunk)
 
 
-def create_fake_worker_app(internal_token: str) -> FastAPI:
+def create_fake_worker_app(
+    internal_token: str, *, worker_id: str | None = None
+) -> FastAPI:
     if not internal_token:
         raise ValueError("internal_token must not be empty")
+    register_secret(internal_token)
+    resolved_worker_id = worker_id or os.environ.get("ASR_WORKER_ID") or "worker-fake"
 
     state = FakeWorkerState()
     app = FastAPI(
@@ -242,25 +263,87 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
 
     @app.exception_handler(WorkerHttpError)
     async def worker_error_handler(
-        _request: Request, exc: WorkerHttpError
+        request: Request, exc: WorkerHttpError
     ) -> JSONResponse:
         code = "invalid_request" if exc.status_code < 500 else "worker_failure"
+        request.state.error_code = code
         return _worker_error_response(exc.status_code, exc.message, code=code)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
-        _request: Request, _exc: RequestValidationError
+        request: Request, _exc: RequestValidationError
     ) -> JSONResponse:
+        request.state.error_code = "invalid_request"
         return _worker_error_response(
             422, "invalid transcription request shape", code="invalid_request"
         )
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(
-        _request: Request, exc: StarletteHTTPException
+        request: Request, exc: StarletteHTTPException
     ) -> JSONResponse:
         code = http_error_code(exc.status_code)
+        request.state.error_code = code
         return _worker_error_response(exc.status_code, str(exc.detail), code=code)
+
+    @app.middleware("http")
+    async def request_logging_middleware(
+        request: Request, call_next: Any
+    ) -> Any:
+        started = time.perf_counter()
+        request.state.request_id = _request_id(
+            request.headers.get("x-request-id")
+        ) or uuid.uuid4().hex
+        try:
+            response = await call_next(request)
+        except Exception:
+            duration_ms = round((time.perf_counter() - started) * 1000, 3)
+            logger.error(
+                "worker request failed",
+                extra={
+                    "event": "request.failed",
+                    "component": COMPONENT,
+                    "worker_id": resolved_worker_id,
+                    "model_id": getattr(request.state, "model_id", None),
+                    "request_id": getattr(request.state, "request_id", None),
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": 500,
+                    "duration_ms": duration_ms,
+                    "error_code": "worker_failure",
+                },
+            )
+            raise
+        duration_ms = round((time.perf_counter() - started) * 1000, 3)
+        status_code = int(response.status_code)
+        request_id = getattr(request.state, "request_id", None)
+        response.headers["X-Request-ID"] = request_id or ""
+        event = "request.completed" if status_code < 400 else "request.failed"
+        extra: dict[str, Any] = {
+            "event": event,
+            "component": COMPONENT,
+            "worker_id": resolved_worker_id,
+            "model_id": getattr(request.state, "model_id", None),
+            "request_id": request_id,
+            "method": request.method,
+            "path": request.url.path,
+            "status_code": status_code,
+            "duration_ms": duration_ms,
+            "error_code": getattr(request.state, "error_code", None),
+        }
+        log_level = (
+            logging.ERROR
+            if status_code >= 500
+            else logging.WARNING
+            if status_code >= 400
+            else logging.INFO
+        )
+        logger.log(
+            log_level,
+            "worker request completed" if status_code < 400 else "worker request failed",
+            extra=extra,
+        )
+        return response
 
     @app.get("/health", response_model=WorkerHealth, dependencies=[Depends(require_token)])
     async def health() -> WorkerHealth:
@@ -292,7 +375,13 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
         response_model=WorkerTranscribeResponse,
         dependencies=[Depends(require_token)],
     )
-    async def transcribe(body: WorkerTranscribeRequest) -> WorkerTranscribeResponse:
+    async def transcribe(
+        body: WorkerTranscribeRequest, request: Request
+    ) -> WorkerTranscribeResponse:
+        request.state.request_id = _request_id(body.request_id) or getattr(
+            request.state, "request_id", uuid.uuid4().hex
+        )
+        request.state.model_id = body.model.id
         _validate_request(body)
         blocked: PendingBlock | None = None
         async with state.lock:
@@ -381,6 +470,17 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
         async with state.lock:
             return {"last_request": state.last_request}
 
+    logger.info(
+        "worker startup ready",
+        extra={
+            "event": "worker.startup.ready",
+            "component": COMPONENT,
+            "worker_id": resolved_worker_id,
+            "adapter": WORKER_NAME,
+            "version": WORKER_VERSION,
+        },
+    )
+
     return app
 
 
@@ -389,9 +489,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9001)
     parser.add_argument("--token", required=True)
+    parser.add_argument("--worker-id", default=None)
     args = parser.parse_args()
+    configure_logging()
     uvicorn.run(
-        create_fake_worker_app(args.token),
+        create_fake_worker_app(args.token, worker_id=args.worker_id),
         host=args.host,
         port=args.port,
         log_level="warning",

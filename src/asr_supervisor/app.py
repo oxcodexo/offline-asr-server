@@ -30,6 +30,7 @@ from asr_contracts.supervisor import (
     SupervisorWorkerList,
     SupervisorWorkerStatus,
 )
+from asr_logging import register_secret
 from asr_supervisor.config import SupervisorConfig
 from asr_supervisor.docker import DockerClient, HttpDockerClient
 from asr_supervisor.health import (
@@ -91,6 +92,7 @@ def create_supervisor_app(
     address_resolver: WorkerAddressResolver | None = None,
     manager: WorkerManager | None = None,
 ) -> FastAPI:
+    register_secret(config.internal_token)
     if manager is None:
         docker_client = docker or HttpDockerClient(config.settings.docker.socket_path)
         manager = WorkerManager(
@@ -293,6 +295,30 @@ def create_supervisor_app(
             state=status.state,
             stopped=status.state == "stopped",
         )
+
+    @app.post(
+        "/v1/workers/{model_id}/preload",
+        response_model=SupervisorWorkerStatus,
+        dependencies=[Depends(require_internal_token)],
+    )
+    async def preload_worker(model_id: str, request: Request) -> SupervisorWorkerStatus:
+        status = await manager.preload_worker(
+            model_id, request_id=getattr(request.state, "request_id", None)
+        )
+        request.state.worker_id = status.worker_id
+        return status
+
+    @app.post(
+        "/v1/workers/{model_id}/unload",
+        response_model=SupervisorWorkerStatus,
+        dependencies=[Depends(require_internal_token)],
+    )
+    async def unload_worker(model_id: str, request: Request) -> SupervisorWorkerStatus:
+        status = await manager.unload_worker(
+            model_id, request_id=getattr(request.state, "request_id", None)
+        )
+        request.state.worker_id = status.worker_id
+        return status
 
     return app
 

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -221,10 +222,14 @@ class JobStore:
             check_same_thread=False,
         )
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 30000")
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 30000")
+            self._migrate(connection)
+        except Exception:
+            connection.close()
+            raise
         self._connection = connection
-        self._migrate(connection)
         return connection
 
     def _migrate(self, connection: sqlite3.Connection) -> None:
@@ -246,6 +251,65 @@ class JobStore:
         with self._lock:
             connection = self._ensure_connection()
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
+
+    def health(self) -> bool:
+        """Return whether the SQLite database is reachable and usable."""
+
+        with self._lock:
+            try:
+                if self._connection is not None:
+                    if not self._path.is_file():
+                        return False
+                    self._connection.execute("PRAGMA user_version").fetchone()
+                    return True
+                if not self._path.exists():
+                    parent = self._path.parent
+                    return parent.is_dir() and os.access(
+                        parent, os.R_OK | os.W_OK | os.X_OK
+                    )
+                if self._path.is_dir():
+                    return False
+                connection = self._ensure_connection()
+                connection.execute("PRAGMA user_version").fetchone()
+                return True
+            except (sqlite3.Error, OSError):
+                if self._connection is not None:
+                    with suppress(sqlite3.Error):
+                        self._connection.close()
+                    self._connection = None
+                return False
+
+    def count_by_status(
+        self,
+        *,
+        owner: str | None = None,
+        model: str | None = None,
+        status: JobStatus | None = None,
+    ) -> dict[str, int]:
+        counts = {item.value: 0 for item in JobStatus}
+        if not self._path.exists() and self._connection is None:
+            return counts
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if owner is not None:
+            clauses.append("owner = ?")
+            parameters.append(owner)
+        if model is not None:
+            clauses.append("model = ?")
+            parameters.append(model)
+        if status is not None:
+            clauses.append("status = ?")
+            parameters.append(status.value)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        rows = self._read(
+            f"SELECT status, COUNT(*) AS count FROM jobs {where} GROUP BY status",
+            tuple(parameters),
+        )
+        for row in rows:
+            status_name = str(row["status"])
+            if status_name in counts:
+                counts[status_name] = int(row["count"])
+        return counts
 
     def close(self) -> None:
         with self._lock:

@@ -19,8 +19,10 @@ from asr_gateway.vad import SpeechRegion
 from asr_gateway.wav_io import inspect_wav
 
 API_KEY = "sk-test-key"
+ADMIN_KEY = "sk-test-admin-key"
 INTERNAL_TOKEN = "test-internal-token"
 API_HEADERS = {"Authorization": f"Bearer {API_KEY}"}
+ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_KEY}"}
 
 
 class WholeAudioSpeechDetector:
@@ -103,6 +105,8 @@ def write_gateway_files(
     languages: list[str] | None = None,
     capabilities: dict[str, bool] | None = None,
     api_keys: list[tuple[str, str] | dict[str, Any]] | None = None,
+    admin_key: str | None = None,
+    admin_label: str = "admin",
     port: int = 8080,
     ops_port: int | None = None,
     chunk_max_seconds: float = 30.0,
@@ -181,7 +185,12 @@ def write_gateway_files(
         else:
             key_entries.append(api_key)
     secrets = root / "secrets.toml"
-    write_secrets_file(secrets, keys=key_entries)
+    write_secrets_file(
+        secrets,
+        keys=key_entries,
+        admin_key=admin_key,
+        admin_label=admin_label,
+    )
 
     return GatewayFiles(
         config=config,
@@ -192,7 +201,14 @@ def write_gateway_files(
     )
 
 
-def write_secrets_file(path: Path, *, keys: list[dict[str, Any]]) -> None:
+def write_secrets_file(
+    path: Path,
+    *,
+    keys: list[dict[str, Any]],
+    admin_key: str | None = None,
+    admin_label: str = "admin",
+    internal_token: str = INTERNAL_TOKEN,
+) -> None:
     rendered_keys: list[str] = []
     for api_key in keys:
         fields = [
@@ -208,13 +224,21 @@ def write_secrets_file(path: Path, *, keys: list[dict[str, Any]]) -> None:
                 f"rate_limit_per_minute = {api_key['rate_limit_per_minute']}"
             )
         rendered_keys.append("  { " + ", ".join(fields) + " }")
+    admin_section = ""
+    if admin_key is not None:
+        admin_section = (
+            "\n[admin]\n"
+            f"label = {json.dumps(admin_label)}\n"
+            f"key = {json.dumps(admin_key)}\n"
+        )
     path.write_text(
         "[api]\n"
         "keys = [\n"
         + ",\n".join(rendered_keys)
         + "\n]\n"
         "\n[worker]\n"
-        f"internal_token = {json.dumps(INTERNAL_TOKEN)}\n",
+        f"internal_token = {json.dumps(internal_token)}\n"
+        + admin_section,
         encoding="utf-8",
     )
 

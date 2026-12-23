@@ -17,6 +17,7 @@ from pydantic import (
 
 from asr_gateway.manifest import ADAPTERS, Manifest, ManifestError, load_manifest
 from asr_gateway.toml_io import TomlFileError, format_validation_errors, read_toml
+from asr_logging import register_secret
 
 DEFAULT_SUPERVISOR_HOST = "0.0.0.0"
 DEFAULT_SUPERVISOR_PORT = 9100
@@ -199,11 +200,13 @@ def load_supervisor_config(config_path: Path, secrets_path: Path) -> SupervisorC
 
     _validate_enabled_images(settings, manifest)
     _validate_state_directory(settings.state.directory)
+    internal_token = secrets.worker.internal_token.get_secret_value()
+    register_secret(internal_token)
 
     return SupervisorConfig(
         settings=settings,
         manifest=manifest,
-        internal_token=secrets.worker.internal_token.get_secret_value(),
+        internal_token=internal_token,
         state_directory=settings.state.directory,
     )
 

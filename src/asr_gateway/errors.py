@@ -63,7 +63,10 @@ def internal_error_response() -> JSONResponse:
 
 def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(ApiError)
-    async def api_error_handler(_request: Request, exc: ApiError) -> JSONResponse:
+    async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
+        request.state.error_code = exc.code
+        request.state.error_type = exc.error_type
+        request.state.error_message = exc.message
         return JSONResponse(
             status_code=exc.status_code,
             content=error_envelope(
@@ -77,7 +80,7 @@ def install_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
-        _request: Request, exc: RequestValidationError
+        request: Request, exc: RequestValidationError
     ) -> JSONResponse:
         errors = exc.errors()
         first = errors[0] if errors else None
@@ -92,6 +95,9 @@ def install_exception_handlers(app: FastAPI) -> None:
                 message = f"Invalid request: {location}: {detail}"
             else:
                 message = f"Invalid request: {detail}"
+        request.state.error_code = "invalid_request"
+        request.state.error_type = "invalid_request_error"
+        request.state.error_message = message
         return JSONResponse(
             status_code=422,
             content=error_envelope(
@@ -104,10 +110,13 @@ def install_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(
-        _request: Request, exc: StarletteHTTPException
+        request: Request, exc: StarletteHTTPException
     ) -> JSONResponse:
         detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
         code = http_error_code(exc.status_code)
+        request.state.error_code = code
+        request.state.error_type = "invalid_request_error"
+        request.state.error_message = detail
         return JSONResponse(
             status_code=exc.status_code,
             content=error_envelope(
@@ -120,5 +129,10 @@ def install_exception_handlers(app: FastAPI) -> None:
         )
 
     @app.exception_handler(Exception)
-    async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    async def unhandled_exception_handler(
+        request: Request, exc: Exception
+    ) -> JSONResponse:
+        request.state.error_code = "internal_error"
+        request.state.error_type = "server_error"
+        request.state.error_message = "Internal server error."
         return internal_error_response()

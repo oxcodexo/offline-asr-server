@@ -9,7 +9,12 @@ from urllib.parse import quote
 import httpx
 from pydantic import ValidationError
 
-from asr_contracts.supervisor import EnsureWorkerResponse, SupervisorReadiness
+from asr_contracts.supervisor import (
+    EnsureWorkerResponse,
+    SupervisorReadiness,
+    SupervisorWorkerList,
+    SupervisorWorkerStatus,
+)
 
 
 class SupervisorUnavailable(Exception):
@@ -39,6 +44,7 @@ class WorkerRoute:
     worker_id: str
     container_id: str | None
     lease_id: str | None
+    started: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +121,7 @@ class SupervisorClient:
                 worker_id=payload.worker_id,
                 container_id=payload.container_id,
                 lease_id=payload.lease_id,
+                started=payload.started,
             )
         message = _error_message(response)
         code = _error_code(response) or "worker_startup_failed"
@@ -157,6 +164,119 @@ class SupervisorClient:
             raise SupervisorUnavailable(
                 f"supervisor release failed with HTTP {response.status_code}"
             )
+
+    async def list_workers(self, request_id: str | None = None) -> list[SupervisorWorkerStatus]:
+        response = await self._request(
+            "GET",
+            "/v1/workers",
+            request_id=request_id,
+            timeout=min(self._request_timeout_seconds, 10.0),
+        )
+        if response.status_code == 200:
+            try:
+                payload = SupervisorWorkerList.model_validate(response.json())
+            except (ValueError, ValidationError) as exc:
+                raise SupervisorUnavailable(
+                    "supervisor returned an invalid worker list response"
+                ) from exc
+            return list(payload.workers)
+        if response.status_code in (401, 403):
+            raise SupervisorUnavailable("supervisor rejected the gateway internal token")
+        raise SupervisorUnavailable(
+            _error_message(response)
+            or f"supervisor worker listing failed with HTTP {response.status_code}"
+        )
+
+    async def get_worker(
+        self, model_id: str, request_id: str | None = None
+    ) -> SupervisorWorkerStatus:
+        path = f"/v1/workers/{quote(model_id, safe='')}"
+        status = await self._worker_action(
+            "GET",
+            path,
+            model_id=model_id,
+            request_id=request_id,
+            timeout=min(self._request_timeout_seconds, 10.0),
+        )
+        return status
+
+    async def preload_worker(
+        self, model_id: str, request_id: str | None = None
+    ) -> SupervisorWorkerStatus:
+        path = f"/v1/workers/{quote(model_id, safe='')}/preload"
+        return await self._worker_action(
+            "POST",
+            path,
+            model_id=model_id,
+            request_id=request_id,
+            timeout=self._request_timeout_seconds,
+        )
+
+    async def unload_worker(
+        self, model_id: str, request_id: str | None = None
+    ) -> SupervisorWorkerStatus:
+        path = f"/v1/workers/{quote(model_id, safe='')}/unload"
+        return await self._worker_action(
+            "POST",
+            path,
+            model_id=model_id,
+            request_id=request_id,
+            timeout=self._request_timeout_seconds,
+        )
+
+    async def _worker_action(
+        self,
+        method: str,
+        path: str,
+        *,
+        model_id: str,
+        request_id: str | None,
+        timeout: float,
+    ) -> SupervisorWorkerStatus:
+        response = await self._request(
+            method,
+            path,
+            request_id=request_id,
+            timeout=timeout,
+        )
+        if response.status_code == 200:
+            try:
+                status = SupervisorWorkerStatus.model_validate(response.json())
+            except (ValueError, ValidationError) as exc:
+                raise SupervisorUnavailable(
+                    "supervisor returned an invalid worker status response"
+                ) from exc
+            if status.model_id != model_id:
+                raise SupervisorUnavailable(
+                    "supervisor worker response model_id did not match the request"
+                )
+            return status
+        message = _error_message(response)
+        code = _error_code(response) or "worker_startup_failed"
+        if response.status_code == 503:
+            raise WorkerStartupFailed(
+                message or f"supervisor could not start a worker for model {model_id!r}",
+                code=code,
+                retry_after=_retry_after(response),
+            )
+        if response.status_code == 404:
+            raise WorkerStartupFailed(
+                message or f"model {model_id!r} is not configured in the supervisor",
+                code="model_not_found",
+                retry_after=5,
+            )
+        if response.status_code in (401, 403):
+            raise SupervisorUnavailable("supervisor rejected the gateway internal token")
+        if response.status_code >= 500:
+            raise WorkerStartupFailed(
+                message or "supervisor worker action failed",
+                code=code,
+                retry_after=_retry_after(response),
+            )
+        raise SupervisorUnavailable(
+            message
+            or f"supervisor rejected worker action with HTTP {response.status_code}"
+        )
 
     async def readiness(self) -> ControlPlaneHealth:
         try:

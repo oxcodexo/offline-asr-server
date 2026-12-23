@@ -21,9 +21,15 @@ from asr_contracts import (
     WorkerTranscribeOptions,
     WorkerTranscribeRequest,
 )
+from asr_gateway.admin_routes import register_admin_routes
 from asr_gateway.auth import require_api_key
 from asr_gateway.chunking import build_chunks
-from asr_gateway.config import ApiPrincipal, Settings, load_settings
+from asr_gateway.config import (
+    ApiPrincipal,
+    Settings,
+    load_settings,
+    register_settings_secrets,
+)
 from asr_gateway.errors import ApiError, install_exception_handlers
 from asr_gateway.formats import Segment, render_srt, render_vtt
 from asr_gateway.ingest import prepare_audio, safe_suffix, save_upload
@@ -31,7 +37,9 @@ from asr_gateway.job_manager import JobManager
 from asr_gateway.job_routes import register_job_routes
 from asr_gateway.job_store import JobStore
 from asr_gateway.manifest import ModelRegistry
+from asr_gateway.metrics import Metrics
 from asr_gateway.middleware import install_request_context_middleware
+from asr_gateway.observability import RecentErrorStore
 from asr_gateway.rate_limit import RateLimiter
 from asr_gateway.request_context import (
     get_job_manager,
@@ -87,6 +95,8 @@ def create_app_from_settings(
     vad_detector: VoiceActivityDetector | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
+    register_settings_secrets(settings)
+
     @asynccontextmanager
     async def lifespan(lifespan_app: FastAPI) -> AsyncIterator[None]:
         await lifespan_app.state.job_manager.start()
@@ -126,6 +136,10 @@ def create_app_from_settings(
     app.state.rate_limiter = RateLimiter()
     app.state.clock = clock if clock is not None else time.time
     app.state.created_at = int(float(app.state.clock()))
+    app.state.metrics = Metrics()
+    app.state.recent_errors = RecentErrorStore(
+        clock=lambda: float(app.state.clock()),
+    )
     app.state.schedulers = SchedulerRegistry(
         settings.manifest.models,
         max_queued_jobs_per_model=settings.gateway.jobs.max_queued_jobs_per_model,
@@ -140,7 +154,10 @@ def create_app_from_settings(
         worker_client=app.state.worker_client,
         clock=lambda: float(app.state.clock()),
         schedulers=app.state.schedulers,
+        metrics=app.state.metrics,
+        recent_errors=app.state.recent_errors,
     )
+    app.state.worker_router.gateway_state = app.state
 
     install_request_context_middleware(app)
     install_exception_handlers(app)
@@ -285,6 +302,7 @@ def create_app_from_settings(
                     request=worker_request,
                     request_id=request_id,
                     on_route=record_worker_route,
+                    metrics=getattr(request.app.state, "metrics", None),
                 )
                 try:
                     result = await get_schedulers(request).for_model(
@@ -293,6 +311,11 @@ def create_app_from_settings(
                         operation,
                         timeout=settings.gateway.limits.sync_max_wait_seconds,
                     )
+                    metrics = getattr(request.app.state, "metrics", None)
+                    if metrics is not None:
+                        metrics.record_chunks_processed(
+                            resolved_model.id, len(result.chunks)
+                        )
                 except SyncWaitTimeout:
                     logger.warning(
                         "worker.sync_wait_timeout",
@@ -434,4 +457,5 @@ def create_app_from_settings(
 
     register_job_routes(v1)
     app.include_router(v1)
+    register_admin_routes(app)
     return app

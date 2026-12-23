@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from asr_logging import register_secret
 from asr_worker_qwen_hf.snapshot import REQUIRED_FILES_BY_ADAPTER
 
 DEFAULT_GPU_ID = 0
@@ -232,7 +233,7 @@ def parse_worker_config(
         "log_level": "ASR_WORKER_LOG_LEVEL",
     }
     try:
-        return WorkerConfig(
+        worker_config = WorkerConfig(
             model_id=model_id or "",
             model_path=Path(model_path_raw or ""),
             adapter=adapter or "",
@@ -257,6 +258,8 @@ def parse_worker_config(
             worker_id=worker_id,
             log_level=log_level,
         )
+        register_secret(worker_config.internal_token)
+        return worker_config
     except WorkerConfigError:
         raise
     except ValueError as exc:

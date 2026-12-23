@@ -8,6 +8,7 @@ import functools
 import logging
 import shutil
 import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +38,8 @@ from asr_gateway.job_store import (
     JobStore,
 )
 from asr_gateway.manifest import ModelEntry, ModelRegistry
+from asr_gateway.metrics import Metrics
+from asr_gateway.observability import RecentErrorStore
 from asr_gateway.scheduler import (
     ModelScheduler,
     SchedulerCancelled,
@@ -47,6 +50,7 @@ from asr_gateway.vad import VoiceActivityDetector
 from asr_gateway.worker_call import WorkerCall
 from asr_gateway.worker_client import WorkerClient, WorkerError
 from asr_gateway.worker_router import WorkerRouter
+from asr_logging import redact_text
 
 logger = logging.getLogger("asr_gateway.jobs")
 ChunkOutcome = Literal["ok", "cancelled", "failed", "deleted"]
@@ -118,6 +122,8 @@ class JobManager:
         worker_client: WorkerClient,
         clock: Callable[[], float],
         schedulers: SchedulerRegistry,
+        metrics: Metrics | None = None,
+        recent_errors: RecentErrorStore | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -127,6 +133,8 @@ class JobManager:
         self._worker_client = worker_client
         self._clock = clock
         self._schedulers = schedulers
+        self._metrics = metrics
+        self._recent_errors = recent_errors
         self._jobs_root = settings.state_directory / "jobs"
         self._requests_root = settings.state_directory / "requests"
         self._wake = asyncio.Event()
@@ -549,7 +557,11 @@ class JobManager:
         except Exception:
             logger.exception(
                 "job.processing_failed",
-                extra={"event": "job.processing_failed", "job_id": job_id},
+                extra={
+                    "event": "job.processing_failed",
+                    "job_id": job_id,
+                    "model_id": job.model,
+                },
             )
             await self._fail_job(
                 job_id, "processing_failed", "The job could not be processed."
@@ -693,6 +705,8 @@ class JobManager:
                 await self._cancel_job(job.id)
                 return "cancelled"
             if failures > MAX_CHUNK_RETRIES:
+                if self._metrics is not None:
+                    self._metrics.record_chunk_failure(model.id)
                 await self._fail_job(
                     job.id,
                     "worker_failure",
@@ -722,6 +736,7 @@ class JobManager:
                     adapter_options=job.adapter_options,
                 ),
             )
+            chunk_started = time.perf_counter()
             try:
                 result = await self._call_worker(job.id, model, request, request_id)
             except asyncio.CancelledError:
@@ -737,6 +752,9 @@ class JobManager:
                         "event": "job.chunk.failed",
                         "job_id": job.id,
                         "model_id": model.id,
+                        "request_id": request_id,
+                        "chunk_index": chunk.ordinal,
+                        "attempt": attempts,
                     },
                 )
                 failure = ChunkFailure(
@@ -754,13 +772,20 @@ class JobManager:
                     now=self._now(),
                 ):
                     return "deleted"
+                if self._metrics is not None:
+                    self._metrics.record_chunks_processed(model.id, 1)
                 logger.info(
                     "job.chunk.completed",
                     extra={
                         "event": "job.chunk.completed",
                         "job_id": job.id,
                         "model_id": model.id,
+                        "request_id": request_id,
                         "chunk_index": chunk.ordinal,
+                        "attempt": attempts,
+                        "duration_ms": round(
+                            (time.perf_counter() - chunk_started) * 1000, 3
+                        ),
                     },
                 )
                 return "ok"
@@ -779,8 +804,29 @@ class JobManager:
                 except JobNotFoundError:
                     return "deleted"
                 if failures <= MAX_CHUNK_RETRIES:
+                    if self._metrics is not None:
+                        self._metrics.record_chunk_retry(model.id)
+                    logger.warning(
+                        "job.chunk.retrying",
+                        extra={
+                            "event": "job.chunk.retrying",
+                            "job_id": job.id,
+                            "model_id": model.id,
+                            "request_id": request_id,
+                            "chunk_index": chunk.ordinal,
+                            "attempt": attempts,
+                            "error_code": failure.code,
+                        },
+                    )
                     continue
-            await self._fail_job(job.id, failure.code, failure.message)
+            if self._metrics is not None:
+                self._metrics.record_chunk_failure(model.id)
+            await self._fail_job(
+                job.id,
+                failure.code,
+                failure.message,
+                request_id=request_id,
+            )
             return "failed"
 
     async def _call_worker(
@@ -796,6 +842,7 @@ class JobManager:
             model=model,
             request=request,
             request_id=request_id,
+            metrics=self._metrics,
         )
         return await self._schedulers.for_model(model.id).run_async_chunk(
             job_id, operation
@@ -848,7 +895,14 @@ class JobManager:
                 },
             )
 
-    async def _fail_job(self, job_id: str, code: str, message: str) -> None:
+    async def _fail_job(
+        self,
+        job_id: str,
+        code: str,
+        message: str,
+        *,
+        request_id: str | None = None,
+    ) -> None:
         current = self._store.get_job(job_id)
         if current is None:
             self.discard_job_directory(job_id)
@@ -859,6 +913,7 @@ class JobManager:
         if current.cancel_requested:
             await self._cancel_job(job_id)
             return
+        message = redact_text(message)
         now = self._now()
         finished = await self._finish_job(
             job_id,
@@ -868,13 +923,27 @@ class JobManager:
             error_message=message,
         )
         if finished:
+            if self._metrics is not None:
+                self._metrics.record_job_failure(current.model)
+            if self._recent_errors is not None:
+                self._recent_errors.add(
+                    code=code,
+                    message=message,
+                    model_id=current.model,
+                    job_id=job_id,
+                    request_id=request_id,
+                )
+            started_at = current.started_at or current.created_at
             logger.warning(
                 "job.failed",
                 extra={
                     "event": "job.failed",
                     "job_id": job_id,
+                    "model_id": current.model,
+                    "request_id": request_id,
                     "error_code": code,
                     "error": message,
+                    "duration_ms": round((now - started_at) * 1000, 3),
                 },
             )
 
@@ -894,7 +963,11 @@ class JobManager:
         if finished:
             logger.info(
                 "job.cancelled",
-                extra={"event": "job.cancelled", "job_id": job_id},
+                extra={
+                    "event": "job.cancelled",
+                    "job_id": job_id,
+                    "model_id": current.model,
+                },
             )
 
     async def _finish_job(

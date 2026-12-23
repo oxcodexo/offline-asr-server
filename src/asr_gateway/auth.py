@@ -49,3 +49,46 @@ async def require_api_key(request: Request) -> ApiPrincipal:
             headers={"Retry-After": str(retry_after)},
         )
     return principal
+
+
+async def require_admin_key(request: Request) -> ApiPrincipal:
+    """Authenticate an admin request with explicit gating semantics.
+
+    When no admin key is configured the admin namespace behaves as if it does
+    not exist (404). A valid regular API key is forbidden (403), while missing
+    or invalid credentials are unauthorized (401).
+    """
+
+    settings = get_settings(request)
+    if not settings.admin_configured:
+        raise ApiError(
+            404,
+            "The admin API is not enabled.",
+            code="not_found",
+        )
+    authorization = request.headers.get("authorization")
+    token = parse_bearer_token(authorization)
+    if token is None:
+        raise ApiError(
+            401,
+            "Missing or invalid admin bearer key.",
+            code="invalid_admin_key",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    principal = settings.authenticate_admin(token)
+    if principal is not None:
+        request.state.api_key_label = principal.label
+        request.state.admin_authenticated = True
+        return principal
+    if settings.authenticate(token) is not None:
+        raise ApiError(
+            403,
+            "A regular API key cannot access the admin API.",
+            code="admin_required",
+        )
+    raise ApiError(
+        401,
+        "Incorrect admin key provided.",
+        code="invalid_admin_key",
+        headers={"WWW-Authenticate": "Bearer"},
+    )

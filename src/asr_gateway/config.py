@@ -35,6 +35,7 @@ from asr_gateway.vad import (
     DEFAULT_THRESHOLD,
     VadParameters,
 )
+from asr_logging import register_secret
 
 DEFAULT_RATE_LIMIT_PER_MINUTE = 60
 DEFAULT_MAX_DURATION_SECONDS = 2 * 60 * 60
@@ -330,11 +331,26 @@ class WorkerSecrets(BaseModel):
         return value
 
 
+class AdminSecrets(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(default="admin", min_length=1)
+    key: SecretStr
+
+    @field_validator("key")
+    @classmethod
+    def key_must_not_be_empty(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value():
+            raise ValueError("admin key must not be empty")
+        return value
+
+
 class Secrets(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     api: ApiSecrets
     worker: WorkerSecrets
+    admin: AdminSecrets | None = None
 
 
 @dataclass(frozen=True)
@@ -376,6 +392,20 @@ class Settings:
                 )
         return None
 
+    def authenticate_admin(self, presented_key: str) -> ApiPrincipal | None:
+        admin = self.secrets.admin
+        if admin is None:
+            return None
+        presented = presented_key.encode("utf-8")
+        configured = admin.key.get_secret_value().encode("utf-8")
+        if not hmac.compare_digest(configured, presented):
+            return None
+        return ApiPrincipal(label=admin.label)
+
+    @property
+    def admin_configured(self) -> bool:
+        return self.secrets.admin is not None
+
     @property
     def internal_token(self) -> str:
         return self.secrets.worker.internal_token.get_secret_value()
@@ -406,6 +436,7 @@ def load_settings(config_path: Path, secrets_path: Path) -> Settings:
         raise ConfigError(
             f"invalid secrets file {secrets_path}: {format_validation_errors(exc)}"
         ) from None
+    register_secrets_values(secrets)
 
     config_directory = config_path.parent
     gateway.state.directory = _resolve_path(config_directory, gateway.state.directory)
@@ -433,6 +464,20 @@ def load_settings(config_path: Path, secrets_path: Path) -> Settings:
         manifest=manifest,
         state_directory=state_directory,
     )
+
+
+def register_secrets_values(secrets: Secrets) -> None:
+    """Register gateway secret values so JSON log formatting scrubs them."""
+
+    for api_key in secrets.api.keys:
+        register_secret(api_key.key.get_secret_value())
+    if secrets.admin is not None:
+        register_secret(secrets.admin.key.get_secret_value())
+    register_secret(secrets.worker.internal_token.get_secret_value())
+
+
+def register_settings_secrets(settings: Settings) -> None:
+    register_secrets_values(settings.secrets)
 
 
 def _validate_api_key_allowlists(secrets: Secrets, manifest: Manifest) -> None:
