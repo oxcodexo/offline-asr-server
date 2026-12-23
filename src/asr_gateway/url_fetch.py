@@ -8,15 +8,11 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from asr_gateway.config import UrlFetchSettings
+from asr_gateway.config import UrlFetchSettings, default_port_for_scheme
 from asr_gateway.errors import ApiError
 
 READ_CHUNK_BYTES = 1024 * 1024
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
-
-
-def _default_port(scheme: str) -> int:
-    return 80 if scheme == "http" else 443
 
 
 def validate_allowed_url(url: str, settings: UrlFetchSettings) -> str:
@@ -27,6 +23,8 @@ def validate_allowed_url(url: str, settings: UrlFetchSettings) -> str:
             code="url_fetch_disabled",
             param="url",
         )
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in url):
+        raise _url_not_allowed("The audio URL contains invalid control characters.")
     try:
         parsed = urlsplit(url)
         port = parsed.port
@@ -40,14 +38,9 @@ def validate_allowed_url(url: str, settings: UrlFetchSettings) -> str:
     if parsed.hostname is None:
         raise _url_not_allowed("The audio URL must include a host.")
     host = parsed.hostname.lower()
-    effective_port = port if port is not None else _default_port(scheme)
-    for entry in settings.allowlist:
-        if (
-            entry.scheme == scheme
-            and entry.host.lower() == host
-            and entry.port == effective_port
-        ):
-            return url
+    effective_port = port if port is not None else default_port_for_scheme(scheme)
+    if settings.allows_origin(scheme, host, effective_port):
+        return url
     raise ApiError(
         422,
         f"Audio URL origin {scheme}://{host}:{effective_port} is not in the allowlist.",
@@ -58,6 +51,15 @@ def validate_allowed_url(url: str, settings: UrlFetchSettings) -> str:
 
 def _url_not_allowed(message: str) -> ApiError:
     return ApiError(422, message, code="url_not_allowed", param="url")
+
+
+def _too_large(max_bytes: int) -> ApiError:
+    return ApiError(
+        413,
+        f"Audio URL exceeds the maximum size of {max_bytes} bytes.",
+        code="url_too_large",
+        param="url",
+    )
 
 
 async def fetch_allowed_url(
@@ -83,6 +85,9 @@ async def fetch_allowed_url(
             code="url_fetch_timeout",
             param="url",
         ) from None
+    except httpx.InvalidURL:
+        destination.unlink(missing_ok=True)
+        raise _url_not_allowed("The audio URL is malformed.") from None
     except httpx.HTTPError:
         destination.unlink(missing_ok=True)
         raise ApiError(
@@ -146,23 +151,13 @@ async def _fetch(
                     except ValueError:
                         declared_size = 0
                     if declared_size > max_bytes:
-                        raise ApiError(
-                            413,
-                            f"Audio URL exceeds the maximum size of {max_bytes} bytes.",
-                            code="url_too_large",
-                            param="url",
-                        )
+                        raise _too_large(max_bytes)
                 total = 0
                 with destination.open("wb") as output:
                     async for chunk in response.aiter_bytes(READ_CHUNK_BYTES):
                         total += len(chunk)
                         if total > max_bytes:
-                            raise ApiError(
-                                413,
-                                f"Audio URL exceeds the maximum size of {max_bytes} bytes.",
-                                code="url_too_large",
-                                param="url",
-                            )
+                            raise _too_large(max_bytes)
                         output.write(chunk)
                 if total == 0:
                     raise ApiError(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -59,13 +60,54 @@ def test_job_and_url_fetch_defaults_and_allowlist_parsing(tmp_path: Path) -> Non
     ]
 
 
-def test_invalid_url_allowlist_entries_fail_at_startup(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("entry", "message"),
+    [
+        ("", "must not be empty"),
+        ("ftp://media.internal", "must use an http or https scheme"),
+        ("http://user:pass@media.internal", "must not include credentials"),
+        ("http://media.internal/path", "must be an origin"),
+        ("http://media.internal/?q=1", "must be an origin"),
+        ({"scheme": "http"}, "requires scheme and host"),
+        ({"scheme": "http", "host": "media.internal", "path": "/x"}, "unknown field"),
+    ],
+)
+def test_invalid_url_allowlist_entries_fail_at_startup(
+    tmp_path: Path,
+    entry: str | dict[str, Any],
+    message: str,
+) -> None:
     files = write_gateway_files(
         tmp_path,
         worker_url="http://127.0.0.1:9001",
-        url_allowlist=["http://media.internal/path"],
+        url_allowlist=[entry],
     )
-    with pytest.raises(ConfigError, match="must be an origin"):
+    with pytest.raises(ConfigError, match=message):
+        load_settings(files.config, files.secrets)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"retention_seconds": 0.0}, "retention_seconds"),
+        ({"cleanup_interval_seconds": 0.0}, "cleanup_interval_seconds"),
+        ({"url_timeout_seconds": 0.0}, "timeout_seconds"),
+        ({"url_max_redirects": -1}, "max_redirects"),
+        ({"max_duration_seconds": 0.0}, "max_duration_seconds"),
+        ({"max_base64_bytes": 0}, "max_base64_bytes"),
+    ],
+)
+def test_invalid_job_url_fetch_and_audio_limits_fail_at_startup(
+    tmp_path: Path,
+    overrides: dict[str, Any],
+    message: str,
+) -> None:
+    files = write_gateway_files(
+        tmp_path,
+        worker_url="http://127.0.0.1:9001",
+        **overrides,
+    )
+    with pytest.raises(ConfigError, match=message):
         load_settings(files.config, files.secrets)
 
 

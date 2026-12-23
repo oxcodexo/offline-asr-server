@@ -49,8 +49,9 @@ from asr_gateway.supervisor_client import (
 )
 from asr_gateway.vad import SileroVoiceActivityDetector, VoiceActivityDetector
 from asr_gateway.validation import (
+    ensure_model_allowed,
     parse_adapter_options,
-    resolve_request_model,
+    resolve_model_reference,
     validate_language_hint,
     validate_requested_capabilities,
 )
@@ -176,10 +177,9 @@ def create_app_from_settings(
         adapter_options: Annotated[str | None, Form()] = None,
     ) -> Response:
         settings = get_settings(request)
-        resolved_model = resolve_request_model(
-            get_registry(request), principal, model
-        )
+        resolved_model = resolve_model_reference(get_registry(request), model)
         request.state.model_id = resolved_model.id
+        ensure_model_allowed(principal, resolved_model)
 
         requested_format = response_format.strip().lower()
         if requested_format not in SUPPORTED_RESPONSE_FORMATS:

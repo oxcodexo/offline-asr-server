@@ -11,8 +11,8 @@ from asr_gateway.languages import normalize_language_hint
 from asr_gateway.manifest import ModelEntry, ModelRegistry
 
 
-def resolve_request_model(
-    registry: ModelRegistry, principal: ApiPrincipal, model_reference: str
+def resolve_model_reference(
+    registry: ModelRegistry, model_reference: str
 ) -> ModelEntry:
     reference = model_reference.strip()
     if not reference:
@@ -30,14 +30,17 @@ def resolve_request_model(
             code="model_not_found",
             param="model",
         )
-    if not principal.allows_model(resolved_model.id, resolved_model.aliases):
+    return resolved_model
+
+
+def ensure_model_allowed(principal: ApiPrincipal, model: ModelEntry) -> None:
+    if not principal.allows_model(model.id, model.aliases):
         raise ApiError(
             403,
-            f"This API key is not allowed to use model {resolved_model.id!r}.",
+            f"This API key is not allowed to use model {model.id!r}.",
             code="model_not_allowed",
             param="model",
         )
-    return resolved_model
 
 
 def validate_language_hint(model: ModelEntry, raw_hint: str | None) -> str | None:

@@ -117,7 +117,7 @@ class UrlAllowlistEntry(BaseModel):
         return host
 
 
-def _default_port_for_scheme(scheme: str) -> int:
+def default_port_for_scheme(scheme: str) -> int:
     if scheme == "http":
         return 80
     if scheme == "https":
@@ -154,7 +154,7 @@ def _parse_allowlist_entry(value: Any) -> dict[str, Any]:
         return {
             "scheme": scheme,
             "host": parsed.hostname,
-            "port": port if port is not None else _default_port_for_scheme(scheme),
+            "port": port if port is not None else default_port_for_scheme(scheme),
         }
     if isinstance(value, Mapping):
         raw_map = dict(value)
@@ -174,7 +174,7 @@ def _parse_allowlist_entry(value: Any) -> dict[str, Any]:
             raise ValueError("URL allowlist entry host must be a string")
         port = raw_map.get("port")
         if port is None:
-            port = _default_port_for_scheme(scheme)
+            port = default_port_for_scheme(scheme)
         return {"scheme": scheme, "host": raw_host, "port": port}
     raise ValueError(
         "URL allowlist entries must be origin strings or { scheme, host, port } tables"
@@ -196,6 +196,16 @@ class UrlFetchSettings(BaseModel):
         if not isinstance(value, list):
             raise ValueError("URL allowlist must be a list of entries")
         return [_parse_allowlist_entry(item) for item in value]
+
+    def allows_origin(self, scheme: str, host: str, port: int) -> bool:
+        normalized_scheme = scheme.lower()
+        normalized_host = host.lower()
+        return any(
+            entry.scheme == normalized_scheme
+            and entry.host == normalized_host
+            and entry.port == port
+            for entry in self.allowlist
+        )
 
 
 class WorkerSettings(BaseModel):

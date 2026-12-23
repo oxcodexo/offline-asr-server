@@ -29,6 +29,14 @@ class WorkerError(Exception):
         self.retryable = retryable
 
 
+def _invalid_response(message: str) -> WorkerError:
+    return WorkerError(
+        message,
+        code="worker_invalid_response",
+        retryable=True,
+    )
+
+
 class WorkerClient:
     def __init__(self, *, internal_token: str, request_timeout_seconds: float) -> None:
         self._internal_token = internal_token
@@ -86,40 +94,28 @@ class WorkerClient:
         try:
             payload = response.json()
         except ValueError as exc:
-            raise WorkerError(
-                "worker returned non-JSON response",
-                code="worker_invalid_response",
-                retryable=True,
-            ) from exc
+            raise _invalid_response("worker returned non-JSON response") from exc
 
         try:
             result = WorkerTranscribeResponse.model_validate(payload)
         except ValidationError as exc:
-            raise WorkerError(
-                "worker returned an invalid response shape",
-                code="worker_invalid_response",
-                retryable=True,
+            raise _invalid_response(
+                "worker returned an invalid response shape"
             ) from exc
 
         if result.request_id != request.request_id:
-            raise WorkerError(
-                "worker response request_id did not match the request",
-                code="worker_invalid_response",
-                retryable=True,
+            raise _invalid_response(
+                "worker response request_id did not match the request"
             )
         if result.model_id != model.id:
-            raise WorkerError(
-                "worker response model_id did not match the request",
-                code="worker_invalid_response",
-                retryable=True,
+            raise _invalid_response(
+                "worker response model_id did not match the request"
             )
         expected_ids = [chunk.id for chunk in request.chunks]
         actual_ids = [chunk.id for chunk in result.chunks]
         if actual_ids != expected_ids:
-            raise WorkerError(
-                "worker response chunks did not match the request order",
-                code="worker_invalid_response",
-                retryable=True,
+            raise _invalid_response(
+                "worker response chunks did not match the request order"
             )
         return result
 

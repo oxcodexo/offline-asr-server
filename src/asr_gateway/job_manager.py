@@ -7,6 +7,7 @@ import contextlib
 import logging
 import shutil
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,6 +26,7 @@ from asr_gateway.formats import Segment
 from asr_gateway.ingest import prepare_job_audio
 from asr_gateway.job_store import (
     TERMINAL_STATUSES,
+    ChunkPlanEntry,
     InvalidJobTransition,
     JobChunkRecord,
     JobNotFoundError,
@@ -40,7 +42,14 @@ from asr_gateway.worker_router import WorkerRouter
 
 logger = logging.getLogger("asr_gateway.jobs")
 ChunkOutcome = Literal["ok", "cancelled", "failed", "deleted"]
-MAX_CHUNK_ATTEMPTS = 2
+MAX_CHUNK_RETRIES = 1
+
+
+@dataclass(frozen=True)
+class ChunkFailure:
+    code: str
+    message: str
+    retryable: bool
 
 
 def job_work_directory(state_directory: Path, job_id: str) -> Path:
@@ -73,18 +82,16 @@ class JobManager:
         self._wake = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._active_job_tasks: dict[str, asyncio.Task[None]] = {}
+        self._aborting_job_ids: set[str] = set()
         self._stopping = False
         self._pending_job_ids: set[str] = set()
         self._active_request_dirs: set[Path] = set()
 
-    @property
-    def store(self) -> JobStore:
-        return self._store
-
-    def reserve_job_directory(self, job_id: str) -> None:
+    def protect_pending_job(self, job_id: str) -> None:
         self._pending_job_ids.add(job_id)
 
-    def release_job_directory(self, job_id: str) -> None:
+    def unprotect_pending_job(self, job_id: str) -> None:
         self._pending_job_ids.discard(job_id)
 
     def register_request_directory(self, directory: Path) -> None:
@@ -98,6 +105,17 @@ class JobManager:
             job_work_directory(self._settings.state_directory, job_id),
             ignore_errors=True,
         )
+
+    async def abort_job(self, job_id: str) -> None:
+        """Cancel an active processing task, including its in-flight worker call."""
+
+        task = self._active_job_tasks.get(job_id)
+        if task is None or task.done():
+            return
+        self._aborting_job_ids.add(job_id)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
     def notify(self) -> None:
         self._wake.set()
@@ -177,7 +195,20 @@ class JobManager:
                 claimed = self._store.claim_job(job_id, self._now())
                 if claimed is None:
                     continue
-                await self._process_job(claimed)
+                task = asyncio.create_task(
+                    self._process_job(claimed),
+                    name=f"asr-gateway-job-{claimed.id}",
+                )
+                self._active_job_tasks[claimed.id] = task
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    if claimed.id not in self._aborting_job_ids:
+                        raise
+                finally:
+                    self._aborting_job_ids.discard(claimed.id)
+                    if self._active_job_tasks.get(claimed.id) is task:
+                        self._active_job_tasks.pop(claimed.id, None)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -424,7 +455,12 @@ class JobManager:
         if not audio_chunks:
             return []
         plan = [
-            (chunk.id, str(chunk.path), chunk.start, chunk.end)
+            ChunkPlanEntry(
+                chunk_id=chunk.id,
+                path=str(chunk.path),
+                start=chunk.start,
+                end=chunk.end,
+            )
             for chunk in audio_chunks
         ]
         return self._store.save_chunk_plan(
@@ -445,7 +481,7 @@ class JobManager:
                 "The selected model has no configured path.",
             )
             return "failed"
-        attempts = chunk.attempts
+        failures = chunk.retryable_failures
         while True:
             current = self._store.get_job(job.id)
             if current is None:
@@ -453,7 +489,7 @@ class JobManager:
             if current.cancel_requested:
                 await self._cancel_job(job.id)
                 return "cancelled"
-            if attempts >= MAX_CHUNK_ATTEMPTS:
+            if failures > MAX_CHUNK_RETRIES:
                 await self._fail_job(
                     job.id,
                     "worker_failure",
@@ -488,17 +524,7 @@ class JobManager:
             except asyncio.CancelledError:
                 raise
             except (WorkerStartupFailed, SupervisorUnavailable, WorkerError) as exc:
-                code, message, retryable = _classify_failure(exc)
-                latest = self._store.get_job(job.id)
-                if latest is None:
-                    return "deleted"
-                if latest.cancel_requested:
-                    await self._cancel_job(job.id)
-                    return "cancelled"
-                if retryable and attempts < MAX_CHUNK_ATTEMPTS:
-                    continue
-                await self._fail_job(job.id, code, message)
-                return "failed"
+                failure = _classify_failure(exc)
             except Exception:
                 logger.exception(
                     "job.chunk.failed",
@@ -508,37 +534,49 @@ class JobManager:
                         "model_id": model.id,
                     },
                 )
-                latest = self._store.get_job(job.id)
-                if latest is None:
-                    return "deleted"
-                if latest.cancel_requested:
-                    await self._cancel_job(job.id)
-                    return "cancelled"
-                if attempts < MAX_CHUNK_ATTEMPTS:
-                    continue
-                await self._fail_job(
-                    job.id, "worker_unavailable", "The transcription worker failed."
+                failure = ChunkFailure(
+                    "worker_unavailable",
+                    "The transcription worker failed.",
+                    True,
                 )
-                return "failed"
-            chunk_result = result.chunks[0]
-            if not self._store.complete_chunk(
-                job.id,
-                chunk.ordinal,
-                text=chunk_result.text,
-                language=chunk_result.language,
-                now=self._now(),
-            ):
+            else:
+                chunk_result = result.chunks[0]
+                if not self._store.complete_chunk(
+                    job.id,
+                    chunk.ordinal,
+                    text=chunk_result.text,
+                    language=result.language or chunk_result.language,
+                    now=self._now(),
+                ):
+                    return "deleted"
+                logger.info(
+                    "job.chunk.completed",
+                    extra={
+                        "event": "job.chunk.completed",
+                        "job_id": job.id,
+                        "model_id": model.id,
+                        "chunk_index": chunk.ordinal,
+                    },
+                )
+                return "ok"
+
+            latest = self._store.get_job(job.id)
+            if latest is None:
                 return "deleted"
-            logger.info(
-                "job.chunk.completed",
-                extra={
-                    "event": "job.chunk.completed",
-                    "job_id": job.id,
-                    "model_id": model.id,
-                    "chunk_index": chunk.ordinal,
-                },
-            )
-            return "ok"
+            if latest.cancel_requested:
+                await self._cancel_job(job.id)
+                return "cancelled"
+            if failure.retryable:
+                try:
+                    failures = self._store.increment_chunk_failure(
+                        job.id, chunk.ordinal, self._now()
+                    )
+                except JobNotFoundError:
+                    return "deleted"
+                if failures <= MAX_CHUNK_RETRIES:
+                    continue
+            await self._fail_job(job.id, failure.code, failure.message)
+            return "failed"
 
     async def _call_worker(
         self,
@@ -597,7 +635,7 @@ class JobManager:
                     "event": "job.succeeded",
                     "job_id": job.id,
                     "model_id": model.id,
-                    "duration_ms": round(duration_seconds * 1000, 3),
+                    "audio_duration_ms": round(duration_seconds * 1000, 3),
                 },
             )
 
@@ -688,12 +726,12 @@ class JobManager:
 
 def _classify_failure(
     exc: WorkerStartupFailed | SupervisorUnavailable | WorkerError,
-) -> tuple[str, str, bool]:
+) -> ChunkFailure:
     if isinstance(exc, WorkerStartupFailed):
         retryable = exc.code not in {"model_not_found", "model_disabled"}
-        return exc.code, exc.message, retryable
+        return ChunkFailure(exc.code, exc.message, retryable)
     if isinstance(exc, SupervisorUnavailable):
-        return (
+        return ChunkFailure(
             "worker_unavailable",
             "The worker control plane is unavailable.",
             True,
@@ -706,7 +744,7 @@ def _classify_failure(
         retryable = exc.retryable
     else:
         retryable = exc.status_code is None or exc.status_code >= 500
-    return code, message, retryable
+    return ChunkFailure(code, message, retryable)
 
 
-__all__ = ["JobManager", "MAX_CHUNK_ATTEMPTS", "job_work_directory"]
+__all__ = ["JobManager", "MAX_CHUNK_RETRIES", "job_work_directory"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import threading
 import time
@@ -16,6 +17,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from asr_contracts import WorkerTranscribeRequest, WorkerTranscribeResponse
 from asr_gateway import create_app
 from asr_gateway.job_store import (
     InvalidJobTransition,
@@ -30,6 +32,7 @@ from asr_gateway.supervisor_client import (
     WorkerStartupFailed,
 )
 from asr_gateway.vad import VoiceActivityDetector
+from asr_gateway.worker_client import WorkerClient, WorkerError
 from asr_gateway.worker_router import StaticWorkerRouter
 from tests.support import (
     API_KEY,
@@ -94,6 +97,118 @@ class ManualClock:
 
     def advance(self, seconds: float) -> None:
         self.now += seconds
+
+
+class CrashOnceWorkerClient:
+    """Fail the first call like a dropped worker connection, then delegate."""
+
+    def __init__(self, delegate: WorkerClient) -> None:
+        self._delegate = delegate
+        self.calls = 0
+
+    async def transcribe(
+        self,
+        model: ModelEntry,
+        request: WorkerTranscribeRequest,
+        *,
+        base_url: str | None = None,
+    ) -> WorkerTranscribeResponse:
+        self.calls += 1
+        if self.calls == 1:
+            raise WorkerError(
+                "worker connection reset",
+                code="worker_unavailable",
+                retryable=True,
+            )
+        return await self._delegate.transcribe(model, request, base_url=base_url)
+
+
+class ResponseLanguageWorkerClient:
+    """Override response and chunk languages to exercise language precedence."""
+
+    def __init__(
+        self,
+        delegate: WorkerClient,
+        *,
+        response_language: str | None,
+        chunk_language: str | None,
+    ) -> None:
+        self._delegate = delegate
+        self._response_language = response_language
+        self._chunk_language = chunk_language
+
+    async def transcribe(
+        self,
+        model: ModelEntry,
+        request: WorkerTranscribeRequest,
+        *,
+        base_url: str | None = None,
+    ) -> WorkerTranscribeResponse:
+        result = await self._delegate.transcribe(model, request, base_url=base_url)
+        return result.model_copy(
+            update={
+                "language": self._response_language,
+                "chunks": [
+                    chunk.model_copy(update={"language": self._chunk_language})
+                    for chunk in result.chunks
+                ],
+            }
+        )
+
+
+class BlockingWorkerClient:
+    """Block the first worker call until cancelled, then delegate later calls."""
+
+    def __init__(self, delegate: WorkerClient) -> None:
+        self._delegate = delegate
+        self.calls = 0
+        self.started = threading.Event()
+        self.cancelled = threading.Event()
+
+    async def transcribe(
+        self,
+        model: ModelEntry,
+        request: WorkerTranscribeRequest,
+        *,
+        base_url: str | None = None,
+    ) -> WorkerTranscribeResponse:
+        self.calls += 1
+        if self.calls == 1:
+            self.started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                raise
+        return await self._delegate.transcribe(model, request, base_url=base_url)
+
+
+class FailThenBlockWorkerClient:
+    """Raise one retryable failure, then block during the retry call."""
+
+    def __init__(self, delegate: WorkerClient) -> None:
+        self._delegate = delegate
+        self.calls = 0
+        self.blocked = threading.Event()
+
+    async def transcribe(
+        self,
+        model: ModelEntry,
+        request: WorkerTranscribeRequest,
+        *,
+        base_url: str | None = None,
+    ) -> WorkerTranscribeResponse:
+        self.calls += 1
+        if self.calls == 1:
+            raise WorkerError(
+                "transient worker outage",
+                code="worker_unavailable",
+                retryable=True,
+            )
+        if self.calls == 2:
+            self.blocked.set()
+            await asyncio.Event().wait()
+        return await self._delegate.transcribe(model, request, base_url=base_url)
 
 
 class ColdStartOnceRouter:
@@ -597,6 +712,8 @@ def test_url_ingestion_allowlist_and_rejections(
                 (f"https://127.0.0.1:{port}/clip.wav", "url_not_allowed"),
                 ("file:///etc/passwd", "url_not_allowed"),
                 ("http://user:pass@127.0.0.1/clip.wav", "url_not_allowed"),
+                ("http://[::1", "url_not_allowed"),
+                (f"http://127.0.0.1:{port}/clip.wav\n", "url_not_allowed"),
             ]
             for bad_url, code in rejected_urls:
                 response = submit_json(
@@ -785,11 +902,24 @@ def test_job_submission_validates_model_permissions_language_and_capabilities(
             client.post(
                 "/v1/jobs",
                 headers=auth_headers,
-                data={"model": "fake-echo"},
+                files={"model": (None, "fake-echo")},
             ),
         )
         assert missing_file.status_code == 422
         assert missing_file.json()["error"]["code"] == "missing_file"
+
+        unsupported_media = cast(
+            httpx.Response,
+            client.post(
+                "/v1/jobs",
+                headers=auth_headers,
+                data={"model": "fake-echo"},
+            ),
+        )
+        assert unsupported_media.status_code == 415
+        assert (
+            unsupported_media.json()["error"]["code"] == "unsupported_media_type"
+        )
 
         bad_content_type = cast(
             httpx.Response,
@@ -1207,6 +1337,136 @@ def test_restart_recovers_running_and_preserves_queued_jobs(
     assert state["request_count"] == 5
 
 
+def test_worker_response_language_takes_precedence_over_chunk_language(
+    tmp_path: Path,
+    worker_url: str,
+    auth_headers: dict[str, str],
+) -> None:
+    files = write_gateway_files(tmp_path, worker_url=worker_url)
+    audio = generate_audio(tmp_path / "clip.wav", seconds=0.5)
+    app = make_app(files)
+    delegate = cast(WorkerClient, app.state.worker_client)
+    cast(Any, app.state.job_manager)._worker_client = (
+        ResponseLanguageWorkerClient(
+            delegate,
+            response_language="es",
+            chunk_language="fr",
+        )
+    )
+
+    with TestClient(app) as client:
+        response = submit_multipart(client, auth_headers, audio)
+        assert response.status_code == 202
+        detail = wait_for_status(
+            client, auth_headers, response.json()["id"], "succeeded"
+        )
+        assert detail["result"]["language"] == "es"
+
+
+def test_worker_crash_retries_failed_chunk_once(
+    tmp_path: Path,
+    worker_url: str,
+    auth_headers: dict[str, str],
+) -> None:
+    files = write_gateway_files(tmp_path, worker_url=worker_url)
+    audio = generate_audio(tmp_path / "clip.wav", seconds=0.5)
+    app = make_app(files)
+    delegate = cast(WorkerClient, app.state.worker_client)
+    crash_client = CrashOnceWorkerClient(delegate)
+    cast(Any, app.state.job_manager)._worker_client = crash_client
+
+    with TestClient(app) as client:
+        response = submit_multipart(client, auth_headers, audio)
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+        detail = wait_for_status(client, auth_headers, job_id, "succeeded")
+        assert "fake worker transcribed chunk-000" in detail["result"]["text"]
+        assert_state_audio_dirs_empty(files)
+
+    assert crash_client.calls == 2
+    state = fake_worker_state(worker_url)
+    assert state["started_count"] == 1
+    assert state["request_count"] == 1
+
+
+def test_restart_after_retryable_failure_preserves_retry_budget(
+    tmp_path: Path,
+    worker_url: str,
+    auth_headers: dict[str, str],
+) -> None:
+    files = write_gateway_files(tmp_path, worker_url=worker_url)
+    audio = generate_audio(tmp_path / "clip.wav", seconds=0.5)
+    first_app = make_app(files)
+    delegate = cast(WorkerClient, first_app.state.worker_client)
+    blocking_client = FailThenBlockWorkerClient(delegate)
+    cast(Any, first_app.state.job_manager)._worker_client = blocking_client
+
+    with TestClient(first_app) as client:
+        response = submit_multipart(client, auth_headers, audio)
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+        assert blocking_client.blocked.wait(timeout=5.0)
+
+    store = JobStore(files.state / "jobs.sqlite3")
+    try:
+        interrupted = store.get_job(job_id)
+        assert interrupted is not None
+        assert interrupted.status is JobStatus.RUNNING
+        chunks = store.get_chunks(job_id)
+        assert len(chunks) == 1
+        assert chunks[0].attempts == 2
+        assert chunks[0].retryable_failures == 1
+    finally:
+        store.close()
+
+    with TestClient(make_app(files)) as client:
+        detail = wait_for_status(client, auth_headers, job_id, "succeeded")
+        assert "fake worker transcribed chunk-000" in detail["result"]["text"]
+        assert_state_audio_dirs_empty(files)
+
+    state = fake_worker_state(worker_url)
+    assert state["started_count"] == 1
+    assert state["request_count"] == 1
+
+
+def test_delete_active_job_aborts_worker_call_and_releases_next_job(
+    tmp_path: Path,
+    worker_url: str,
+    auth_headers: dict[str, str],
+) -> None:
+    files = write_gateway_files(tmp_path, worker_url=worker_url)
+    audio = generate_audio(tmp_path / "clip.wav", seconds=0.5)
+    app = make_app(files)
+    delegate = cast(WorkerClient, app.state.worker_client)
+    blocking_client = BlockingWorkerClient(delegate)
+    cast(Any, app.state.job_manager)._worker_client = blocking_client
+
+    with TestClient(app) as client:
+        first = submit_multipart(client, auth_headers, audio)
+        assert first.status_code == 202
+        first_id = first.json()["id"]
+        assert blocking_client.started.wait(timeout=5.0)
+
+        second = submit_multipart(client, auth_headers, audio)
+        assert second.status_code == 202
+        second_id = second.json()["id"]
+
+        deleted = client.delete(f"/v1/jobs/{first_id}", headers=auth_headers)
+        assert deleted.status_code == 204
+        assert blocking_client.cancelled.is_set()
+        assert (
+            client.get(f"/v1/jobs/{first_id}", headers=auth_headers).status_code
+            == 404
+        )
+        assert not job_work_directory(files, first_id).exists()
+
+        detail = wait_for_status(client, auth_headers, second_id, "succeeded")
+        assert "fake worker transcribed chunk-000" in detail["result"]["text"]
+        assert_state_audio_dirs_empty(files)
+
+    assert blocking_client.calls == 2
+
+
 def test_infrastructure_failure_retries_chunk_once_then_succeeds(
     tmp_path: Path,
     worker_url: str,
@@ -1331,24 +1591,62 @@ def test_terminal_jobs_expire_after_retention_with_injectable_clock(
     )
     clock = ManualClock(1000.0)
     audio = generate_audio(tmp_path / "clip.wav", seconds=0.5)
+    control_fake_worker(
+        worker_url,
+        fail_next=1,
+        failure_status=422,
+        failure_message="deterministic failure",
+    )
 
     with TestClient(make_app(files, clock=clock)) as client:
-        response = submit_multipart(client, auth_headers, audio)
-        assert response.status_code == 202
-        job_id = response.json()["id"]
-        detail = wait_for_status(client, auth_headers, job_id, "succeeded")
-        assert detail["expires_at"] == 1100.0
+        failed_response = submit_multipart(client, auth_headers, audio)
+        assert failed_response.status_code == 202
+        failed_id = failed_response.json()["id"]
+        assert wait_for_status(client, auth_headers, failed_id, "failed")[
+            "expires_at"
+        ] == 1100.0
+
+        control_fake_worker(worker_url, delay_seconds=0.5)
+        succeeded_response = submit_multipart(client, auth_headers, audio)
+        assert succeeded_response.status_code == 202
+        succeeded_id = succeeded_response.json()["id"]
+        wait_until(
+            lambda: (
+                fetch_job(client, auth_headers, succeeded_id)["status"] == "running"
+                and fake_worker_state(worker_url)["in_flight"] >= 1
+            ),
+            message="second job did not start",
+        )
+        cancelled_response = submit_multipart(client, auth_headers, audio)
+        assert cancelled_response.status_code == 202
+        cancelled_id = cancelled_response.json()["id"]
+        cancelled = client.post(
+            f"/v1/jobs/{cancelled_id}/cancel", headers=auth_headers
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json()["status"] == "cancelled"
+        assert cancelled.json()["expires_at"] == 1100.0
+
+        succeeded = wait_for_status(client, auth_headers, succeeded_id, "succeeded")
+        assert succeeded["expires_at"] == 1100.0
 
         clock.advance(50.0)
         time.sleep(0.15)
-        assert client.get(f"/v1/jobs/{job_id}", headers=auth_headers).status_code == 200
+        for job_id in (failed_id, succeeded_id, cancelled_id):
+            assert (
+                client.get(f"/v1/jobs/{job_id}", headers=auth_headers).status_code
+                == 200
+            )
 
         clock.advance(60.0)
         wait_until(
-            lambda: client.get(f"/v1/jobs/{job_id}", headers=auth_headers).status_code
-            == 404,
+            lambda: all(
+                client.get(f"/v1/jobs/{job_id}", headers=auth_headers).status_code
+                == 404
+                for job_id in (failed_id, succeeded_id, cancelled_id)
+            ),
             timeout=3.0,
-            message="expired job was not purged by periodic cleanup",
+            message="expired jobs were not purged by periodic cleanup",
         )
         listing = client.get("/v1/jobs", headers=auth_headers).json()
         assert listing["data"] == []
@@ -1418,7 +1716,7 @@ def test_job_store_migrations_state_machine_ownership_recovery_and_expiration(
     tmp_path: Path,
 ) -> None:
     store = JobStore(tmp_path / "jobs.sqlite3")
-    assert store.schema_version() == 1
+    assert store.schema_version() == 2
     upload = tmp_path / "upload.wav"
     upload.write_bytes(b"data")
 
@@ -1511,6 +1809,8 @@ def test_job_store_migrations_state_machine_ownership_recovery_and_expiration(
     assert queued_cancel.job.cancel_requested is True
     assert queued_cancel.job.finished_at == 50.0
     assert queued_cancel.job.expires_at == 150.0
+    assert queued_cancel.job.upload_path is None
+    assert queued_cancel.job.normalized_path is None
 
     terminal_cancel = store.cancel_job(
         "job-b", owner="b", now=60.0, retention_seconds=100.0
@@ -1530,7 +1830,7 @@ def test_job_store_migrations_state_machine_ownership_recovery_and_expiration(
     store.close()
 
     reopened = JobStore(tmp_path / "jobs.sqlite3")
-    assert reopened.schema_version() == 1
+    assert reopened.schema_version() == 2
     persisted = reopened.get_job("job-c")
     assert persisted is not None
     assert persisted.status is JobStatus.QUEUED

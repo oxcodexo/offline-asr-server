@@ -10,9 +10,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 
 _JOB_COLUMNS = (
@@ -22,8 +22,9 @@ _JOB_COLUMNS = (
 )
 _CHUNK_COLUMNS = (
     "job_id, ordinal, chunk_id, path, start_seconds, end_seconds, text, language, "
-    "attempts, completed_at"
+    "attempts, retryable_failures, completed_at"
 )
+CancelAction = Literal["unchanged", "queued_cancelled", "cancel_requested"]
 
 
 class JobStatus(StrEnum):
@@ -101,6 +102,7 @@ class JobChunkRecord:
     text: str | None
     language: str | None
     attempts: int
+    retryable_failures: int
     completed_at: float | None
 
     @property
@@ -109,9 +111,17 @@ class JobChunkRecord:
 
 
 @dataclass(frozen=True)
+class ChunkPlanEntry:
+    chunk_id: str
+    path: str
+    start: float
+    end: float
+
+
+@dataclass(frozen=True)
 class CancelOutcome:
     job: JobRecord
-    action: str  # "unchanged" | "queued_cancelled" | "cancel_requested"
+    action: CancelAction
 
 
 _MIGRATION_1 = (
@@ -164,7 +174,17 @@ _MIGRATION_1 = (
     """,
 )
 
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, _MIGRATION_1),)
+_MIGRATION_2 = (
+    """
+    ALTER TABLE job_chunks
+        ADD COLUMN retryable_failures INTEGER NOT NULL DEFAULT 0
+    """,
+)
+
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (1, _MIGRATION_1),
+    (2, _MIGRATION_2),
+)
 
 
 class JobStore:
@@ -506,7 +526,7 @@ class JobStore:
     def save_chunk_plan(
         self,
         job_id: str,
-        chunks: list[tuple[str, str, float, float]],
+        chunks: list[ChunkPlanEntry],
         *,
         normalized_path: str,
         duration_seconds: float,
@@ -533,8 +553,15 @@ class JobStore:
                     "INSERT INTO job_chunks (job_id, ordinal, chunk_id, path, "
                     "start_seconds, end_seconds) VALUES (?, ?, ?, ?, ?, ?)",
                     [
-                        (job_id, ordinal, chunk_id, path, start, end)
-                        for ordinal, (chunk_id, path, start, end) in enumerate(chunks)
+                        (
+                            job_id,
+                            ordinal,
+                            chunk.chunk_id,
+                            chunk.path,
+                            chunk.start,
+                            chunk.end,
+                        )
+                        for ordinal, chunk in enumerate(chunks)
                     ],
                 )
         return self.get_chunks(job_id)
@@ -556,6 +583,7 @@ class JobStore:
                 text=row["text"],
                 language=row["language"],
                 attempts=int(row["attempts"]),
+                retryable_failures=int(row["retryable_failures"]),
                 completed_at=(
                     float(row["completed_at"])
                     if row["completed_at"] is not None
@@ -589,6 +617,35 @@ class JobStore:
                 (now, job_id),
             )
             return attempts
+
+    def increment_chunk_failure(
+        self, job_id: str, ordinal: int, now: float
+    ) -> int:
+        with self._transaction() as connection:
+            job_row = connection.execute(
+                "SELECT status FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if job_row is None:
+                raise JobNotFoundError(job_id)
+            chunk_row = connection.execute(
+                "SELECT retryable_failures FROM job_chunks "
+                "WHERE job_id = ? AND ordinal = ?",
+                (job_id, ordinal),
+            ).fetchone()
+            if chunk_row is None:
+                raise JobNotFoundError(f"{job_id}:{ordinal}")
+            failures = int(chunk_row["retryable_failures"]) + 1
+            connection.execute(
+                "UPDATE job_chunks SET retryable_failures = ? "
+                "WHERE job_id = ? AND ordinal = ?",
+                (failures, job_id, ordinal),
+            )
+            connection.execute(
+                "UPDATE jobs SET updated_at = ? WHERE id = ?",
+                (now, job_id),
+            )
+            return failures
 
     def complete_chunk(
         self,
@@ -643,7 +700,8 @@ class JobStore:
             if current is JobStatus.QUEUED:
                 connection.execute(
                     "UPDATE jobs SET status = ?, cancel_requested = 1, updated_at = ?, "
-                    "finished_at = ?, expires_at = ? WHERE id = ?",
+                    "finished_at = ?, expires_at = ?, upload_path = NULL, "
+                    "normalized_path = NULL WHERE id = ?",
                     (
                         JobStatus.CANCELLED.value,
                         now,
@@ -709,7 +767,9 @@ class JobStore:
 
 __all__ = [
     "ALLOWED_TRANSITIONS",
+    "CancelAction",
     "CancelOutcome",
+    "ChunkPlanEntry",
     "InvalidJobTransition",
     "JobChunkRecord",
     "JobNotFoundError",

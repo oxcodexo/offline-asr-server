@@ -33,8 +33,9 @@ from asr_gateway.request_context import (
 )
 from asr_gateway.url_fetch import fetch_allowed_url
 from asr_gateway.validation import (
+    ensure_model_allowed,
     parse_adapter_options_value,
-    resolve_request_model,
+    resolve_model_reference,
     validate_language_hint,
     validate_requested_capabilities,
 )
@@ -42,6 +43,15 @@ from asr_gateway.validation import (
 logger = logging.getLogger("asr_gateway.jobs.http")
 
 AudioKind = Literal["file", "base64", "url"]
+
+
+@dataclass(frozen=True)
+class ExtractedAudio:
+    kind: AudioKind
+    param: str
+    filename: str | None = None
+    base64_data: str | None = None
+    url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,10 +126,11 @@ def register_job_routes(v1: APIRouter) -> None:
             adapter_options = parse_adapter_options_value(
                 submission.adapter_options_raw
             )
-            resolved_model = resolve_request_model(
-                registry, principal, submission.model_reference
+            resolved_model = resolve_model_reference(
+                registry, submission.model_reference
             )
             request.state.model_id = resolved_model.id
+            ensure_model_allowed(principal, resolved_model)
             language_hint = validate_language_hint(resolved_model, submission.language)
             validate_requested_capabilities(
                 resolved_model,
@@ -138,7 +149,7 @@ def register_job_routes(v1: APIRouter) -> None:
                 )
 
             limits = settings.gateway.limits
-            manager.reserve_job_directory(job_id)
+            manager.protect_pending_job(job_id)
             reserved = True
             work_directory.mkdir(parents=True, exist_ok=False)
             upload_path = work_directory / (
@@ -215,7 +226,7 @@ def register_job_routes(v1: APIRouter) -> None:
             if not created:
                 shutil.rmtree(work_directory, ignore_errors=True)
             if reserved:
-                manager.release_job_directory(job_id)
+                manager.unprotect_pending_job(job_id)
 
     @v1.get("/jobs")
     async def list_jobs(
@@ -305,6 +316,7 @@ def register_job_routes(v1: APIRouter) -> None:
         record = store.get_job_for_owner(job_id, principal.label)
         if record is None:
             raise _job_not_found()
+        await manager.abort_job(job_id)
         manager.discard_job_directory(job_id)
         deleted = store.delete_job(job_id, owner=principal.label)
         if deleted is None:
@@ -321,12 +333,29 @@ async def _parse_submission(request: Request) -> ParsedSubmission:
     )
     if content_type == "application/json":
         return await _parse_json_submission(request)
-    if content_type in {"multipart/form-data", "application/x-www-form-urlencoded"}:
+    if content_type == "multipart/form-data":
         return await _parse_form_submission(request)
     raise ApiError(
         415,
         "POST /v1/jobs requires multipart/form-data or application/json.",
         code="unsupported_media_type",
+    )
+
+
+def _parse_model_reference(raw_model: object) -> str:
+    return raw_model if isinstance(raw_model, str) else ""
+
+
+def _parse_language_value(raw_language: object) -> str | None:
+    if raw_language is None:
+        return None
+    if isinstance(raw_language, str):
+        return raw_language
+    raise ApiError(
+        422,
+        "language must be a string.",
+        code="invalid_language",
+        param="language",
     )
 
 
@@ -349,25 +378,10 @@ async def _parse_form_submission(request: Request) -> ParsedSubmission:
         )
     upload = cast(UploadFile, file_value)
     try:
-        raw_model = form.get("model")
-        model_reference = raw_model if isinstance(raw_model, str) else ""
-        raw_language = form.get("language")
-        if raw_language is None:
-            language: str | None = None
-        elif isinstance(raw_language, str):
-            language = raw_language
-        else:
-            raise ApiError(
-                422,
-                "language must be a string.",
-                code="invalid_language",
-                param="language",
-            )
-        adapter_options_raw: object = form.get("adapter_options")
         return ParsedSubmission(
-            model_reference=model_reference,
-            language=language,
-            adapter_options_raw=adapter_options_raw,
+            model_reference=_parse_model_reference(form.get("model")),
+            language=_parse_language_value(form.get("language")),
+            adapter_options_raw=form.get("adapter_options"),
             kind="file",
             audio_param="file",
             upload=upload,
@@ -393,32 +407,20 @@ async def _parse_json_submission(request: Request) -> ParsedSubmission:
             "The JSON request body must be an object.",
             code="invalid_request",
         )
-    raw_model = payload.get("model")
-    model_reference = raw_model if isinstance(raw_model, str) else ""
-    raw_language = payload.get("language")
-    if raw_language is not None and not isinstance(raw_language, str):
-        raise ApiError(
-            422,
-            "language must be a string.",
-            code="invalid_language",
-            param="language",
-        )
-    kind, audio_param, filename, base64_data, url = _extract_json_audio(payload)
+    audio = _extract_json_audio(payload)
     return ParsedSubmission(
-        model_reference=model_reference,
-        language=raw_language,
+        model_reference=_parse_model_reference(payload.get("model")),
+        language=_parse_language_value(payload.get("language")),
         adapter_options_raw=payload.get("adapter_options"),
-        kind=kind,
-        audio_param=audio_param,
-        filename=filename,
-        base64_data=base64_data,
-        url=url,
+        kind=audio.kind,
+        audio_param=audio.param,
+        filename=audio.filename,
+        base64_data=audio.base64_data,
+        url=audio.url,
     )
 
 
-def _extract_json_audio(
-    payload: dict[str, Any],
-) -> tuple[AudioKind, str, str | None, str | None, str | None]:
+def _extract_json_audio(payload: dict[str, Any]) -> ExtractedAudio:
     base64_candidates: list[tuple[str, object]] = []
     url_candidates: list[tuple[str, object]] = []
     filename = payload.get("filename") if isinstance(payload.get("filename"), str) else None
@@ -486,7 +488,12 @@ def _extract_json_audio(
                 code="invalid_base64",
                 param=field_name,
             )
-        return "base64", field_name, filename, raw_value, None
+        return ExtractedAudio(
+            kind="base64",
+            param=field_name,
+            filename=filename,
+            base64_data=raw_value,
+        )
     if url_candidates:
         field_name, raw_value = url_candidates[0]
         if not isinstance(raw_value, str):
@@ -496,7 +503,12 @@ def _extract_json_audio(
                 code="invalid_url",
                 param=field_name,
             )
-        return "url", field_name, filename, None, raw_value
+        return ExtractedAudio(
+            kind="url",
+            param=field_name,
+            filename=filename,
+            url=raw_value,
+        )
     raise ApiError(
         422,
         "Audio input is required as base64 or an allowlisted URL.",

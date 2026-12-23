@@ -21,6 +21,8 @@ EXTRA_FIELDS = (
     "port",
     "status_code",
     "duration_ms",
+    "audio_duration_ms",
+    "chunk_index",
     "api_key_label",
     "adapter",
     "gpu_id",
