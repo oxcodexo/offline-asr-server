@@ -63,21 +63,52 @@ class GatewayFiles:
     model_path: Path
 
 
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return (
+            "{ "
+            + ", ".join(f"{key} = {_toml_value(item)}" for key, item in value.items())
+            + " }"
+        )
+    raise TypeError(f"unsupported TOML test value: {value!r}")
+
+
 def write_gateway_files(
     root: Path,
     *,
     worker_url: str,
     sync_max_duration_seconds: float = 120.0,
     max_upload_bytes: int = 200 * 1024 * 1024,
+    max_duration_seconds: float = 7200.0,
+    max_base64_bytes: int = 10 * 1024 * 1024,
+    retention_seconds: float = 7 * 24 * 60 * 60,
+    cleanup_interval_seconds: float = 60.0,
+    url_allowlist: list[str | dict[str, Any]] | None = None,
+    url_timeout_seconds: float = 30.0,
+    url_max_redirects: int = 0,
     model_id: str = "fake-echo",
     enabled: bool = True,
-    api_keys: list[tuple[str, str]] | None = None,
+    languages: list[str] | None = None,
+    capabilities: dict[str, bool] | None = None,
+    api_keys: list[tuple[str, str] | dict[str, Any]] | None = None,
     port: int = 8080,
     ops_port: int | None = None,
     chunk_max_seconds: float = 30.0,
 ) -> GatewayFiles:
     model_path = root / "models" / model_id
     model_path.mkdir(parents=True, exist_ok=True)
+    model_languages = ["en", "fr"] if languages is None else languages
+    model_capabilities = (
+        {"segments": True} if capabilities is None else capabilities
+    )
 
     manifest = root / "models.toml"
     manifest.write_text(
@@ -91,8 +122,8 @@ def write_gateway_files(
         "gpu_memory_utilization = 0.9\n"
         "tensor_parallel_size = 1\n"
         f"chunk_max_seconds = {chunk_max_seconds!r}\n"
-        'languages = ["en", "fr"]\n'
-        "capabilities = { segments = true }\n",
+        f"languages = {_toml_value(model_languages)}\n"
+        f"capabilities = {_toml_value(model_capabilities)}\n",
         encoding="utf-8",
     )
 
@@ -105,6 +136,7 @@ def write_gateway_files(
             'host = "127.0.0.1"\n'
             f"port = {ops_port}\n"
         )
+    allowlist = [] if url_allowlist is None else url_allowlist
     config.write_text(
         "[server]\n"
         'host = "127.0.0.1"\n'
@@ -115,6 +147,15 @@ def write_gateway_files(
         "\n[limits]\n"
         f"sync_max_duration_seconds = {sync_max_duration_seconds!r}\n"
         f"max_upload_bytes = {max_upload_bytes}\n"
+        f"max_duration_seconds = {max_duration_seconds!r}\n"
+        f"max_base64_bytes = {max_base64_bytes}\n"
+        "\n[jobs]\n"
+        f"retention_seconds = {retention_seconds!r}\n"
+        f"cleanup_interval_seconds = {cleanup_interval_seconds!r}\n"
+        "\n[url_fetch]\n"
+        f"allowlist = {_toml_value(allowlist)}\n"
+        f"timeout_seconds = {url_timeout_seconds!r}\n"
+        f"max_redirects = {url_max_redirects}\n"
         "\n[worker]\n"
         "request_timeout_seconds = 30.0\n"
         "\n[manifest]\n"
@@ -124,11 +165,15 @@ def write_gateway_files(
 
     if api_keys is None:
         api_keys = [("tests", API_KEY)]
+    key_entries: list[dict[str, Any]] = []
+    for api_key in api_keys:
+        if isinstance(api_key, tuple):
+            label, key = api_key
+            key_entries.append({"label": label, "key": key})
+        else:
+            key_entries.append(api_key)
     secrets = root / "secrets.toml"
-    write_secrets_file(
-        secrets,
-        keys=[{"label": label, "key": key} for label, key in api_keys],
-    )
+    write_secrets_file(secrets, keys=key_entries)
 
     return GatewayFiles(
         config=config,

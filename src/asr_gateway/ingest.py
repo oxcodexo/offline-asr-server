@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import re
 from pathlib import Path
 
@@ -79,6 +81,117 @@ async def prepare_audio(
     return normalized_duration
 
 
+async def validate_job_audio_duration(
+    upload_path: Path,
+    *,
+    max_duration_seconds: float,
+    param: str = "file",
+) -> float:
+    """Probe an async job upload and enforce the global duration cap before enqueue."""
+
+    try:
+        duration = await asyncio.to_thread(probe_duration, upload_path)
+    except AudioProbeError:
+        raise unsupported_audio_error(param=param) from None
+    _reject_over_job_duration_cap(duration, max_duration_seconds, param=param)
+    return duration
+
+
+async def prepare_job_audio(
+    upload_path: Path,
+    normalized_path: Path,
+    *,
+    max_duration_seconds: float,
+    param: str = "file",
+) -> float:
+    try:
+        await validate_job_audio_duration(
+            upload_path,
+            max_duration_seconds=max_duration_seconds,
+            param=param,
+        )
+        try:
+            await asyncio.to_thread(
+                normalize_to_wav_16k_mono, upload_path, normalized_path
+            )
+        except AudioNormalizeError:
+            raise unsupported_audio_error(param=param) from None
+    finally:
+        upload_path.unlink(missing_ok=True)
+
+    try:
+        normalized_duration = await asyncio.to_thread(probe_duration, normalized_path)
+    except AudioProbeError:
+        raise ApiError(
+            422,
+            "The uploaded audio could not be normalized.",
+            code="invalid_audio",
+            param=param,
+        ) from None
+    _reject_over_job_duration_cap(
+        normalized_duration, max_duration_seconds, param=param
+    )
+    return normalized_duration
+
+
+def decode_base64_audio(
+    raw: str,
+    *,
+    max_bytes: int,
+    param: str = "audio_base64",
+) -> bytes:
+    payload = raw.strip()
+    if payload.lower().startswith("data:"):
+        header, separator, data = payload.partition(",")
+        if not separator or ";base64" not in header.lower():
+            raise ApiError(
+                422,
+                "audio must be a base64 string or a base64 data URL.",
+                code="invalid_base64",
+                param=param,
+            )
+        payload = data
+    compact = "".join(payload.split())
+    if not compact:
+        raise ApiError(
+            422,
+            "The base64 audio payload is empty.",
+            code="empty_file",
+            param=param,
+        )
+    max_encoded_length = ((max_bytes + 2) // 3) * 4
+    if len(compact) > max_encoded_length:
+        raise _base64_too_large(max_bytes, param=param)
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError):
+        raise ApiError(
+            422,
+            "audio is not valid base64.",
+            code="invalid_base64",
+            param=param,
+        ) from None
+    if len(decoded) > max_bytes:
+        raise _base64_too_large(max_bytes, param=param)
+    if not decoded:
+        raise ApiError(
+            422,
+            "The base64 audio payload is empty.",
+            code="empty_file",
+            param=param,
+        )
+    return decoded
+
+
+def _base64_too_large(max_bytes: int, *, param: str) -> ApiError:
+    return ApiError(
+        413,
+        f"Decoded audio exceeds the maximum base64 size of {max_bytes} bytes.",
+        code="base64_too_large",
+        param=param,
+    )
+
+
 def _reject_over_sync_cap(duration: float, limit: float) -> None:
     if duration > limit:
         raise ApiError(
@@ -90,12 +203,24 @@ def _reject_over_sync_cap(duration: float, limit: float) -> None:
         )
 
 
-def unsupported_audio_error() -> ApiError:
+def _reject_over_job_duration_cap(
+    duration: float, limit: float, *, param: str
+) -> None:
+    if duration > limit:
+        raise ApiError(
+            422,
+            f"Audio duration {duration:.1f}s exceeds the maximum of {limit:.1f}s.",
+            code="duration_exceeded",
+            param=param,
+        )
+
+
+def unsupported_audio_error(*, param: str = "file") -> ApiError:
     return ApiError(
         415,
         "Unsupported or undecodable audio file.",
         code="unsupported_audio_format",
-        param="file",
+        param=param,
     )
 
 

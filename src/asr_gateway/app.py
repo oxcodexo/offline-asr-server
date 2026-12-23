@@ -7,6 +7,8 @@ import logging
 import shutil
 import time
 import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -25,10 +27,14 @@ from asr_gateway.config import ApiPrincipal, Settings, load_settings
 from asr_gateway.errors import ApiError, install_exception_handlers
 from asr_gateway.formats import Segment, render_srt, render_vtt
 from asr_gateway.ingest import prepare_audio, safe_suffix, save_upload
+from asr_gateway.job_manager import JobManager
+from asr_gateway.job_routes import register_job_routes
+from asr_gateway.job_store import JobStore
 from asr_gateway.manifest import ModelRegistry
 from asr_gateway.middleware import install_request_context_middleware
 from asr_gateway.rate_limit import RateLimiter
 from asr_gateway.request_context import (
+    get_job_manager,
     get_registry,
     get_request_id,
     get_settings,
@@ -44,6 +50,7 @@ from asr_gateway.supervisor_client import (
 from asr_gateway.vad import SileroVoiceActivityDetector, VoiceActivityDetector
 from asr_gateway.validation import (
     parse_adapter_options,
+    resolve_request_model,
     validate_language_hint,
     validate_requested_capabilities,
 )
@@ -61,17 +68,30 @@ def create_app(
     secrets_path: Path,
     *,
     vad_detector: VoiceActivityDetector | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     settings = load_settings(config_path, secrets_path)
-    return create_app_from_settings(settings, vad_detector=vad_detector)
+    return create_app_from_settings(
+        settings, vad_detector=vad_detector, clock=clock
+    )
 
 
 def create_app_from_settings(
     settings: Settings,
     *,
     vad_detector: VoiceActivityDetector | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="ASR Gateway", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(lifespan_app: FastAPI) -> AsyncIterator[None]:
+        await lifespan_app.state.job_manager.start()
+        try:
+            yield
+        finally:
+            await lifespan_app.state.job_manager.stop()
+            lifespan_app.state.job_store.close()
+
+    app = FastAPI(title="ASR Gateway", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.registry = ModelRegistry(settings.manifest.models)
     app.state.worker_client = WorkerClient(
@@ -98,7 +118,18 @@ def create_app_from_settings(
         )
     )
     app.state.rate_limiter = RateLimiter()
-    app.state.created_at = int(time.time())
+    app.state.clock = clock if clock is not None else time.time
+    app.state.created_at = int(float(app.state.clock()))
+    app.state.job_store = JobStore(settings.state_directory / "jobs.sqlite3")
+    app.state.job_manager = JobManager(
+        settings=settings,
+        store=app.state.job_store,
+        registry=app.state.registry,
+        vad_detector=app.state.vad_detector,
+        worker_router=app.state.worker_router,
+        worker_client=app.state.worker_client,
+        clock=lambda: float(app.state.clock()),
+    )
 
     install_request_context_middleware(app)
     install_exception_handlers(app)
@@ -145,31 +176,10 @@ def create_app_from_settings(
         adapter_options: Annotated[str | None, Form()] = None,
     ) -> Response:
         settings = get_settings(request)
-        model_reference = model.strip()
-        if not model_reference:
-            raise ApiError(
-                422,
-                "The model field must not be empty.",
-                code="invalid_model",
-                param="model",
-            )
-
-        resolved_model = get_registry(request).resolve(model_reference)
-        if resolved_model is None:
-            raise ApiError(
-                404,
-                f"The model {model_reference!r} does not exist or is not enabled.",
-                code="model_not_found",
-                param="model",
-            )
+        resolved_model = resolve_request_model(
+            get_registry(request), principal, model
+        )
         request.state.model_id = resolved_model.id
-        if not principal.allows_model(resolved_model.id, resolved_model.aliases):
-            raise ApiError(
-                403,
-                f"This API key is not allowed to use model {resolved_model.id!r}.",
-                code="model_not_allowed",
-                param="model",
-            )
 
         requested_format = response_format.strip().lower()
         if requested_format not in SUPPORTED_RESPONSE_FORMATS:
@@ -201,6 +211,8 @@ def create_app_from_settings(
         upload_path = work_directory / f"upload{safe_suffix(file.filename)}"
         normalized_path = work_directory / "normalized.wav"
         chunks_directory = work_directory / "chunks"
+        job_manager = get_job_manager(request)
+        job_manager.register_request_directory(work_directory)
 
         try:
             work_directory.mkdir(parents=True)
@@ -379,7 +391,9 @@ def create_app_from_settings(
             try:
                 await file.close()
             finally:
+                job_manager.unregister_request_directory(work_directory)
                 shutil.rmtree(work_directory, ignore_errors=True)
 
+    register_job_routes(v1)
     app.include_router(v1)
     return app

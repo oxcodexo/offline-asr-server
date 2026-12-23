@@ -73,6 +73,8 @@ class FakeWorkerState:
     health_failing: bool = False
     health_fail_count: int = 0
     request_count: int = 0
+    started_count: int = 0
+    in_flight: int = 0
     last_request: dict[str, Any] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -86,6 +88,8 @@ class FakeWorkerState:
         self.health_failing = False
         self.health_fail_count = 0
         self.request_count = 0
+        self.started_count = 0
+        self.in_flight = 0
         self.last_request = None
 
     def apply(self, control: FakeWorkerControl) -> None:
@@ -117,6 +121,8 @@ class FakeWorkerState:
             "health_failing": self.health_failing,
             "health_fail_count": self.health_fail_count,
             "request_count": self.request_count,
+            "started_count": self.started_count,
+            "in_flight": self.in_flight,
         }
 
 
@@ -249,17 +255,25 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
     async def transcribe(body: WorkerTranscribeRequest) -> WorkerTranscribeResponse:
         _validate_request(body)
         async with state.lock:
-            if state.delay_seconds:
-                await asyncio.sleep(state.delay_seconds)
-            if state.fail_next > 0:
-                state.fail_next -= 1
-                raise WorkerHttpError(
-                    state.failure_message, status_code=state.failure_status
-                )
-            state.request_count += 1
-            state.last_request = body.model_dump(mode="json")
-            empty_text = state.empty_text
-            empty_text_indices = set(state.empty_text_indices)
+            state.started_count += 1
+            state.in_flight += 1
+            delay_seconds = state.delay_seconds
+        try:
+            if delay_seconds:
+                await asyncio.sleep(delay_seconds)
+            async with state.lock:
+                if state.fail_next > 0:
+                    state.fail_next -= 1
+                    raise WorkerHttpError(
+                        state.failure_message, status_code=state.failure_status
+                    )
+                state.request_count += 1
+                state.last_request = body.model_dump(mode="json")
+                empty_text = state.empty_text
+                empty_text_indices = set(state.empty_text_indices)
+        finally:
+            async with state.lock:
+                state.in_flight -= 1
 
         language = body.options.language or "en"
         return WorkerTranscribeResponse(

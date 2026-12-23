@@ -28,6 +28,45 @@ def test_limit_defaults_match_the_spec() -> None:
 
     assert limits.sync_max_duration_seconds == 120.0
     assert limits.max_upload_bytes == 200 * 1024 * 1024
+    assert limits.max_duration_seconds == 2 * 60 * 60
+    assert limits.max_base64_bytes == 10 * 1024 * 1024
+
+
+def test_job_and_url_fetch_defaults_and_allowlist_parsing(tmp_path: Path) -> None:
+    files = write_gateway_files(
+        tmp_path,
+        worker_url="http://127.0.0.1:9001",
+        url_allowlist=[
+            "HTTP://Media.Internal/",
+            {"scheme": "https", "host": "TTS.Example", "port": 8443},
+            {"scheme": "http", "host": "default-port.example"},
+        ],
+    )
+
+    settings = load_settings(files.config, files.secrets)
+
+    assert settings.gateway.jobs.retention_seconds == 7 * 24 * 60 * 60
+    assert settings.gateway.jobs.cleanup_interval_seconds == 60.0
+    assert settings.gateway.url_fetch.timeout_seconds == 30.0
+    assert settings.gateway.url_fetch.max_redirects == 0
+    entries = settings.gateway.url_fetch.allowlist
+    assert [
+        (entry.scheme, entry.host, entry.port) for entry in entries
+    ] == [
+        ("http", "media.internal", 80),
+        ("https", "tts.example", 8443),
+        ("http", "default-port.example", 80),
+    ]
+
+
+def test_invalid_url_allowlist_entries_fail_at_startup(tmp_path: Path) -> None:
+    files = write_gateway_files(
+        tmp_path,
+        worker_url="http://127.0.0.1:9001",
+        url_allowlist=["http://media.internal/path"],
+    )
+    with pytest.raises(ConfigError, match="must be an origin"):
+        load_settings(files.config, files.secrets)
 
 
 def test_vad_defaults_match_the_bundled_model(tmp_path: Path) -> None:

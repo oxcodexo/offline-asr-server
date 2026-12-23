@@ -19,6 +19,23 @@ directory = "/var/lib/asr"
 [limits]
 sync_max_duration_seconds = 120
 max_upload_bytes = 209715200
+# Asynchronous job duration cap (2 hours by default).
+max_duration_seconds = 7200
+# Maximum decoded audio size accepted as base64 JSON (10 MiB by default).
+max_base64_bytes = 10485760
+
+[jobs]
+# Terminal job metadata/transcripts expire after this many seconds.
+retention_seconds = 604800
+cleanup_interval_seconds = 60
+
+# Internal URL ingestion for async jobs. An empty allowlist disables URL
+# ingestion. Entries are exact origins, e.g. "http://media.internal:8080", or
+# tables: { scheme = "http", host = "media.internal", port = 8080 }.
+[url_fetch]
+allowlist = []
+timeout_seconds = 30
+max_redirects = 0
 
 [worker]
 request_timeout_seconds = 300

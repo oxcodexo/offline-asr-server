@@ -5,9 +5,39 @@ from __future__ import annotations
 import json
 from typing import Any, cast
 
+from asr_gateway.config import ApiPrincipal
 from asr_gateway.errors import ApiError
 from asr_gateway.languages import normalize_language_hint
-from asr_gateway.manifest import ModelEntry
+from asr_gateway.manifest import ModelEntry, ModelRegistry
+
+
+def resolve_request_model(
+    registry: ModelRegistry, principal: ApiPrincipal, model_reference: str
+) -> ModelEntry:
+    reference = model_reference.strip()
+    if not reference:
+        raise ApiError(
+            422,
+            "The model field must not be empty.",
+            code="invalid_model",
+            param="model",
+        )
+    resolved_model = registry.resolve(reference)
+    if resolved_model is None:
+        raise ApiError(
+            404,
+            f"The model {reference!r} does not exist or is not enabled.",
+            code="model_not_found",
+            param="model",
+        )
+    if not principal.allows_model(resolved_model.id, resolved_model.aliases):
+        raise ApiError(
+            403,
+            f"This API key is not allowed to use model {resolved_model.id!r}.",
+            code="model_not_allowed",
+            param="model",
+        )
+    return resolved_model
 
 
 def validate_language_hint(model: ModelEntry, raw_hint: str | None) -> str | None:
@@ -95,6 +125,16 @@ def parse_adapter_options(raw: str | None) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise _invalid_adapter_options()
     return cast(dict[str, Any], parsed)
+
+
+def parse_adapter_options_value(raw: object) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        return parse_adapter_options(raw)
+    if isinstance(raw, dict):
+        return cast(dict[str, Any], raw)
+    raise _invalid_adapter_options()
 
 
 def _invalid_adapter_options() -> ApiError:

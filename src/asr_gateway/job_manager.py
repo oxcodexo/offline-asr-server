@@ -1,0 +1,712 @@
+"""Durable async job processing, cancellation, and retention cleanup."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import shutil
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Literal
+
+from asr_contracts import (
+    WorkerChunk,
+    WorkerModel,
+    WorkerTranscribeOptions,
+    WorkerTranscribeRequest,
+    WorkerTranscribeResponse,
+)
+from asr_gateway.audio import AudioProbeError, probe_duration
+from asr_gateway.chunking import build_chunks
+from asr_gateway.config import Settings
+from asr_gateway.errors import ApiError
+from asr_gateway.formats import Segment
+from asr_gateway.ingest import prepare_job_audio
+from asr_gateway.job_store import (
+    TERMINAL_STATUSES,
+    InvalidJobTransition,
+    JobChunkRecord,
+    JobNotFoundError,
+    JobRecord,
+    JobStatus,
+    JobStore,
+)
+from asr_gateway.manifest import ModelEntry, ModelRegistry
+from asr_gateway.supervisor_client import SupervisorUnavailable, WorkerStartupFailed
+from asr_gateway.vad import VoiceActivityDetector
+from asr_gateway.worker_client import WorkerClient, WorkerError
+from asr_gateway.worker_router import WorkerRouter
+
+logger = logging.getLogger("asr_gateway.jobs")
+ChunkOutcome = Literal["ok", "cancelled", "failed", "deleted"]
+MAX_CHUNK_ATTEMPTS = 2
+
+
+def job_work_directory(state_directory: Path, job_id: str) -> Path:
+    return state_directory / "jobs" / job_id
+
+
+class JobManager:
+    """Processes queued jobs sequentially and enforces retention cleanup."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        store: JobStore,
+        registry: ModelRegistry,
+        vad_detector: VoiceActivityDetector,
+        worker_router: WorkerRouter,
+        worker_client: WorkerClient,
+        clock: Callable[[], float],
+    ) -> None:
+        self._settings = settings
+        self._store = store
+        self._registry = registry
+        self._vad_detector = vad_detector
+        self._worker_router = worker_router
+        self._worker_client = worker_client
+        self._clock = clock
+        self._jobs_root = settings.state_directory / "jobs"
+        self._requests_root = settings.state_directory / "requests"
+        self._wake = asyncio.Event()
+        self._loop_task: asyncio.Task[None] | None = None
+        self._cleanup_task: asyncio.Task[None] | None = None
+        self._stopping = False
+        self._pending_job_ids: set[str] = set()
+        self._active_request_dirs: set[Path] = set()
+
+    @property
+    def store(self) -> JobStore:
+        return self._store
+
+    def reserve_job_directory(self, job_id: str) -> None:
+        self._pending_job_ids.add(job_id)
+
+    def release_job_directory(self, job_id: str) -> None:
+        self._pending_job_ids.discard(job_id)
+
+    def register_request_directory(self, directory: Path) -> None:
+        self._active_request_dirs.add(directory)
+
+    def unregister_request_directory(self, directory: Path) -> None:
+        self._active_request_dirs.discard(directory)
+
+    def discard_job_directory(self, job_id: str) -> None:
+        shutil.rmtree(
+            job_work_directory(self._settings.state_directory, job_id),
+            ignore_errors=True,
+        )
+
+    def notify(self) -> None:
+        self._wake.set()
+
+    def now(self) -> float:
+        return self._now()
+
+    async def start(self) -> None:
+        if self._loop_task is not None:
+            return
+        self._stopping = False
+        now = self._now()
+        if self._store.exists():
+            self._store.ensure_connection()
+            self._store.recover_interrupted_jobs(now)
+            await self.cleanup_once()
+        else:
+            self._cleanup_orphans()
+        self._loop_task = asyncio.create_task(self._run_loop(), name="asr-gateway-jobs")
+        self._cleanup_task = asyncio.create_task(
+            self._run_cleanup(), name="asr-gateway-job-cleanup"
+        )
+
+    async def stop(self) -> None:
+        self._stopping = True
+        self._wake.set()
+        tasks = [
+            task
+            for task in (self._loop_task, self._cleanup_task)
+            if task is not None
+        ]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self._loop_task = None
+        self._cleanup_task = None
+
+    async def cleanup_once(self) -> None:
+        now = self._now()
+        if self._store.exists():
+            expired = self._store.delete_expired(
+                now,
+                retention_seconds=self._settings.gateway.jobs.retention_seconds,
+            )
+            for job_id in expired:
+                self.discard_job_directory(job_id)
+        self._cleanup_orphans()
+
+    def _now(self) -> float:
+        return float(self._clock())
+
+    async def _run_cleanup(self) -> None:
+        interval = self._settings.gateway.jobs.cleanup_interval_seconds
+        while not self._stopping:
+            await asyncio.sleep(interval)
+            try:
+                await self.cleanup_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "job.cleanup.task_failed",
+                    extra={"event": "job.cleanup.task_failed"},
+                )
+
+    async def _run_loop(self) -> None:
+        while not self._stopping:
+            try:
+                job_id = self._next_queued_job_id()
+                if job_id is None:
+                    self._wake.clear()
+                    if self._next_queued_job_id() is None:
+                        await self._wake.wait()
+                    continue
+                claimed = self._store.claim_job(job_id, self._now())
+                if claimed is None:
+                    continue
+                await self._process_job(claimed)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "job.worker_loop_failed",
+                    extra={"event": "job.worker_loop_failed"},
+                )
+                await asyncio.sleep(0.1)
+
+    def _next_queued_job_id(self) -> str | None:
+        if not self._store.exists():
+            return None
+        queued = self._store.queued_job_ids()
+        return queued[0] if queued else None
+
+    def _active_job_ids(self) -> set[str]:
+        if not self._store.exists():
+            return set()
+        return self._store.active_job_ids()
+
+    def _cleanup_orphans(self) -> None:
+        protected_jobs = self._active_job_ids() | self._pending_job_ids
+        self._cleanup_directory(self._jobs_root, protected_jobs)
+        protected_requests = {path.name for path in self._active_request_dirs}
+        self._cleanup_directory(self._requests_root, protected_requests)
+
+    def _cleanup_directory(self, root: Path, keep_names: set[str]) -> None:
+        if not root.is_dir():
+            return
+        for entry in root.iterdir():
+            if entry.name in keep_names:
+                continue
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "job.cleanup.failed",
+                    extra={
+                        "event": "job.cleanup.failed",
+                        "path": str(entry),
+                        "error": str(exc),
+                    },
+                )
+
+    async def _process_job(self, job: JobRecord) -> None:
+        job_id = job.id
+        try:
+            model = self._registry.resolve(job.model)
+            if model is None:
+                await self._fail_job(
+                    job_id,
+                    "model_not_found",
+                    f"The model {job.model!r} does not exist or is not enabled.",
+                )
+                return
+            if model.path is None:
+                await self._fail_job(
+                    job_id,
+                    "model_misconfigured",
+                    "The selected model has no configured path.",
+                )
+                return
+            parent_model = model
+            current = self._store.get_job(job_id)
+            if current is None:
+                return
+            if current.cancel_requested:
+                await self._cancel_job(job_id)
+                return
+
+            normalized_path = self._normalized_path_for(current, job_id)
+            duration: float | None
+            if normalized_path is None:
+                prepared = await self._prepare_normalized_audio(current)
+                if prepared is None:
+                    return
+                normalized_path, duration = prepared
+            else:
+                duration = current.duration_seconds
+                if duration is None:
+                    duration = await self._probe_normalized(normalized_path)
+                    if not self._store.set_normalized_audio(
+                        job_id, str(normalized_path), duration, self._now()
+                    ):
+                        return
+            assert duration is not None
+
+            current = self._store.get_job(job_id)
+            if current is None:
+                return
+            if current.cancel_requested:
+                await self._cancel_job(job_id)
+                return
+
+            chunks = self._store.get_chunks(job_id)
+            if not chunks:
+                planned_chunks = await self._plan_chunks(
+                    job_id,
+                    normalized_path,
+                    parent_model,
+                    duration,
+                )
+                if planned_chunks is None:
+                    return
+                if not planned_chunks:
+                    success_job = self._store.get_job(job_id)
+                    if success_job is None:
+                        return
+                    if success_job.cancel_requested:
+                        await self._cancel_job(job_id)
+                        return
+                    await self._complete_success(
+                        success_job, parent_model, duration, []
+                    )
+                    return
+                chunks = planned_chunks
+
+            for chunk in chunks:
+                if chunk.completed:
+                    continue
+                current = self._store.get_job(job_id)
+                if current is None:
+                    return
+                if current.cancel_requested:
+                    await self._cancel_job(job_id)
+                    return
+                outcome = await self._process_chunk(current, parent_model, chunk)
+                if outcome != "ok":
+                    return
+
+            final_job = self._store.get_job(job_id)
+            if final_job is None:
+                return
+            if final_job.cancel_requested:
+                await self._cancel_job(job_id)
+                return
+            final_chunks = self._store.get_chunks(job_id)
+            final_duration = duration or 0.0
+            if final_chunks:
+                final_duration = max(final_duration, final_chunks[-1].end)
+            await self._complete_success(
+                final_job, parent_model, final_duration, final_chunks
+            )
+        except asyncio.CancelledError:
+            raise
+        except ApiError as exc:
+            await self._fail_job(
+                job_id, exc.code or "invalid_audio", exc.message
+            )
+        except JobNotFoundError:
+            return
+        except Exception:
+            logger.exception(
+                "job.processing_failed",
+                extra={"event": "job.processing_failed", "job_id": job_id},
+            )
+            await self._fail_job(
+                job_id, "processing_failed", "The job could not be processed."
+            )
+        finally:
+            self._cleanup_if_terminal(job_id)
+
+    def _normalized_path_for(self, job: JobRecord, job_id: str) -> Path | None:
+        if job.normalized_path:
+            path = Path(job.normalized_path)
+            if path.is_file():
+                return path
+        fallback = (
+            job_work_directory(self._settings.state_directory, job_id)
+            / "normalized.wav"
+        )
+        upload_path = Path(job.upload_path) if job.upload_path else None
+        if fallback.is_file() and (
+            upload_path is None or not upload_path.is_file()
+        ):
+            return fallback
+        return None
+
+    async def _prepare_normalized_audio(
+        self, job: JobRecord
+    ) -> tuple[Path, float] | None:
+        job_id = job.id
+        work_dir = job_work_directory(self._settings.state_directory, job_id)
+        normalized_path = work_dir / "normalized.wav"
+        upload_path = Path(job.upload_path) if job.upload_path else None
+        if upload_path is None or not upload_path.is_file():
+            if not normalized_path.is_file():
+                raise ApiError(
+                    422,
+                    "The job audio is missing from temporary storage.",
+                    code="invalid_audio",
+                    param="file",
+                )
+            duration = await self._probe_normalized(normalized_path)
+        else:
+            duration = await prepare_job_audio(
+                upload_path,
+                normalized_path,
+                max_duration_seconds=self._settings.gateway.limits.max_duration_seconds,
+                param="file",
+            )
+        if not self._store.set_normalized_audio(
+            job_id, str(normalized_path), duration, self._now()
+        ):
+            return None
+        return normalized_path, duration
+
+    async def _probe_normalized(self, path: Path) -> float:
+        try:
+            return await asyncio.to_thread(probe_duration, path)
+        except AudioProbeError:
+            raise ApiError(
+                422,
+                "The job audio could not be read.",
+                code="invalid_audio",
+                param="file",
+            ) from None
+
+    async def _plan_chunks(
+        self,
+        job_id: str,
+        normalized_path: Path,
+        model: ModelEntry,
+        duration: float,
+    ) -> list[JobChunkRecord] | None:
+        if model.path is None:
+            raise ApiError(
+                500,
+                "The selected model has no configured path.",
+                error_type="server_error",
+                code="model_misconfigured",
+            )
+        work_dir = job_work_directory(self._settings.state_directory, job_id)
+        audio_chunks = await asyncio.to_thread(
+            build_chunks,
+            normalized_path,
+            work_dir / "chunks",
+            self._vad_detector,
+            chunk_max_seconds=model.chunk_max_seconds,
+        )
+        if not audio_chunks:
+            return []
+        plan = [
+            (chunk.id, str(chunk.path), chunk.start, chunk.end)
+            for chunk in audio_chunks
+        ]
+        return self._store.save_chunk_plan(
+            job_id,
+            plan,
+            normalized_path=str(normalized_path),
+            duration_seconds=duration,
+            now=self._now(),
+        )
+
+    async def _process_chunk(
+        self, job: JobRecord, model: ModelEntry, chunk: JobChunkRecord
+    ) -> ChunkOutcome:
+        if model.path is None:
+            await self._fail_job(
+                job.id,
+                "model_misconfigured",
+                "The selected model has no configured path.",
+            )
+            return "failed"
+        attempts = chunk.attempts
+        while True:
+            current = self._store.get_job(job.id)
+            if current is None:
+                return "deleted"
+            if current.cancel_requested:
+                await self._cancel_job(job.id)
+                return "cancelled"
+            if attempts >= MAX_CHUNK_ATTEMPTS:
+                await self._fail_job(
+                    job.id,
+                    "worker_failure",
+                    "The transcription worker failed after the retry limit was reached.",
+                )
+                return "failed"
+            try:
+                attempts = self._store.increment_chunk_attempt(
+                    job.id, chunk.ordinal, self._now()
+                )
+            except JobNotFoundError:
+                return "deleted"
+            request_id = f"{job.id}-{chunk.chunk_id}-{attempts}"
+            request = WorkerTranscribeRequest(
+                request_id=request_id,
+                model=WorkerModel(id=model.id, path=str(model.path)),
+                chunks=[
+                    WorkerChunk(
+                        id=chunk.chunk_id,
+                        path=chunk.path,
+                        start=chunk.start,
+                        end=chunk.end,
+                    )
+                ],
+                options=WorkerTranscribeOptions(
+                    language=job.language,
+                    adapter_options=job.adapter_options,
+                ),
+            )
+            try:
+                result = await self._call_worker(model, request, request_id)
+            except asyncio.CancelledError:
+                raise
+            except (WorkerStartupFailed, SupervisorUnavailable, WorkerError) as exc:
+                code, message, retryable = _classify_failure(exc)
+                latest = self._store.get_job(job.id)
+                if latest is None:
+                    return "deleted"
+                if latest.cancel_requested:
+                    await self._cancel_job(job.id)
+                    return "cancelled"
+                if retryable and attempts < MAX_CHUNK_ATTEMPTS:
+                    continue
+                await self._fail_job(job.id, code, message)
+                return "failed"
+            except Exception:
+                logger.exception(
+                    "job.chunk.failed",
+                    extra={
+                        "event": "job.chunk.failed",
+                        "job_id": job.id,
+                        "model_id": model.id,
+                    },
+                )
+                latest = self._store.get_job(job.id)
+                if latest is None:
+                    return "deleted"
+                if latest.cancel_requested:
+                    await self._cancel_job(job.id)
+                    return "cancelled"
+                if attempts < MAX_CHUNK_ATTEMPTS:
+                    continue
+                await self._fail_job(
+                    job.id, "worker_unavailable", "The transcription worker failed."
+                )
+                return "failed"
+            chunk_result = result.chunks[0]
+            if not self._store.complete_chunk(
+                job.id,
+                chunk.ordinal,
+                text=chunk_result.text,
+                language=chunk_result.language,
+                now=self._now(),
+            ):
+                return "deleted"
+            logger.info(
+                "job.chunk.completed",
+                extra={
+                    "event": "job.chunk.completed",
+                    "job_id": job.id,
+                    "model_id": model.id,
+                    "chunk_index": chunk.ordinal,
+                },
+            )
+            return "ok"
+
+    async def _call_worker(
+        self,
+        model: ModelEntry,
+        request: WorkerTranscribeRequest,
+        request_id: str,
+    ) -> WorkerTranscribeResponse:
+        route = await self._worker_router.acquire(model, request_id)
+        try:
+            return await self._worker_client.transcribe(
+                model, request, base_url=route.address
+            )
+        finally:
+            await self._worker_router.release(model, route, request_id)
+
+    async def _complete_success(
+        self,
+        job: JobRecord,
+        model: ModelEntry,
+        duration_seconds: float,
+        chunks: list[JobChunkRecord],
+    ) -> None:
+        segments: list[Segment] = []
+        for chunk in chunks:
+            text = (chunk.text or "").strip()
+            if text:
+                segments.append(
+                    Segment(start=chunk.start, end=chunk.end, text=text)
+                )
+        language = next(
+            (chunk.language for chunk in chunks if chunk.language is not None),
+            None,
+        ) or job.language
+        result: dict[str, Any] = {
+            "text": " ".join(segment.text for segment in segments),
+            "language": language,
+            "duration_seconds": duration_seconds,
+            "segments": [
+                {"start": segment.start, "end": segment.end, "text": segment.text}
+                for segment in segments
+            ],
+            "model": model.id,
+            "chunk_count": len(chunks),
+        }
+        now = self._now()
+        finished = await self._finish_job(
+            job.id,
+            JobStatus.SUCCEEDED,
+            now=now,
+            result=result,
+        )
+        if finished:
+            logger.info(
+                "job.succeeded",
+                extra={
+                    "event": "job.succeeded",
+                    "job_id": job.id,
+                    "model_id": model.id,
+                    "duration_ms": round(duration_seconds * 1000, 3),
+                },
+            )
+
+    async def _fail_job(self, job_id: str, code: str, message: str) -> None:
+        current = self._store.get_job(job_id)
+        if current is None:
+            self.discard_job_directory(job_id)
+            return
+        if current.status in TERMINAL_STATUSES:
+            self.discard_job_directory(job_id)
+            return
+        if current.cancel_requested:
+            await self._cancel_job(job_id)
+            return
+        now = self._now()
+        finished = await self._finish_job(
+            job_id,
+            JobStatus.FAILED,
+            now=now,
+            error_code=code,
+            error_message=message,
+        )
+        if finished:
+            logger.warning(
+                "job.failed",
+                extra={
+                    "event": "job.failed",
+                    "job_id": job_id,
+                    "error_code": code,
+                    "error": message,
+                },
+            )
+
+    async def _cancel_job(self, job_id: str) -> None:
+        current = self._store.get_job(job_id)
+        if current is None:
+            self.discard_job_directory(job_id)
+            return
+        if current.status in TERMINAL_STATUSES:
+            self.discard_job_directory(job_id)
+            return
+        finished = await self._finish_job(
+            job_id,
+            JobStatus.CANCELLED,
+            now=self._now(),
+        )
+        if finished:
+            logger.info(
+                "job.cancelled",
+                extra={"event": "job.cancelled", "job_id": job_id},
+            )
+
+    async def _finish_job(
+        self,
+        job_id: str,
+        target: JobStatus,
+        *,
+        now: float,
+        result: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> bool:
+        expires_at = now + self._settings.gateway.jobs.retention_seconds
+        try:
+            self._store.transition(
+                job_id,
+                target,
+                now=now,
+                result=result,
+                error_code=error_code,
+                error_message=error_message,
+                expires_at=expires_at,
+            )
+        except JobNotFoundError:
+            self.discard_job_directory(job_id)
+            return False
+        except InvalidJobTransition:
+            self._cleanup_if_terminal(job_id)
+            return False
+        self.discard_job_directory(job_id)
+        return True
+
+    def _cleanup_if_terminal(self, job_id: str) -> None:
+        job = self._store.get_job(job_id)
+        if job is None or job.status in TERMINAL_STATUSES:
+            self.discard_job_directory(job_id)
+
+
+def _classify_failure(
+    exc: WorkerStartupFailed | SupervisorUnavailable | WorkerError,
+) -> tuple[str, str, bool]:
+    if isinstance(exc, WorkerStartupFailed):
+        retryable = exc.code not in {"model_not_found", "model_disabled"}
+        return exc.code, exc.message, retryable
+    if isinstance(exc, SupervisorUnavailable):
+        return (
+            "worker_unavailable",
+            "The worker control plane is unavailable.",
+            True,
+        )
+    message = exc.message or "The transcription worker is unavailable."
+    code = exc.code or (
+        "worker_unavailable" if exc.status_code is None else "worker_failure"
+    )
+    if exc.retryable is not None:
+        retryable = exc.retryable
+    else:
+        retryable = exc.status_code is None or exc.status_code >= 500
+    return code, message, retryable
+
+
+__all__ = ["JobManager", "MAX_CHUNK_ATTEMPTS", "job_work_directory"]

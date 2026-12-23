@@ -1,0 +1,508 @@
+"""HTTP routes for durable asynchronous transcription jobs."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import shutil
+import uuid
+from dataclasses import dataclass
+from typing import Annotated, Any, Literal, cast
+
+from fastapi import APIRouter, Depends, Query, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
+from starlette.datastructures import UploadFile as StarletteUploadFile
+
+from asr_gateway.auth import require_api_key
+from asr_gateway.config import ApiPrincipal
+from asr_gateway.errors import ApiError
+from asr_gateway.ingest import (
+    decode_base64_audio,
+    safe_suffix,
+    save_upload,
+    validate_job_audio_duration,
+)
+from asr_gateway.job_manager import job_work_directory
+from asr_gateway.job_store import JobRecord, JobStatus
+from asr_gateway.request_context import (
+    get_job_manager,
+    get_job_store,
+    get_registry,
+    get_settings,
+)
+from asr_gateway.url_fetch import fetch_allowed_url
+from asr_gateway.validation import (
+    parse_adapter_options_value,
+    resolve_request_model,
+    validate_language_hint,
+    validate_requested_capabilities,
+)
+
+logger = logging.getLogger("asr_gateway.jobs.http")
+
+AudioKind = Literal["file", "base64", "url"]
+
+
+@dataclass(frozen=True)
+class ParsedSubmission:
+    model_reference: str
+    language: str | None
+    adapter_options_raw: object
+    kind: AudioKind
+    audio_param: str
+    upload: UploadFile | None = None
+    filename: str | None = None
+    base64_data: str | None = None
+    url: str | None = None
+
+
+def serialize_job(job: JobRecord) -> dict[str, Any]:
+    error = None
+    if job.error_code is not None:
+        error = {"code": job.error_code, "message": job.error_message or ""}
+    return {
+        "id": job.id,
+        "object": "job",
+        "status": job.status.value,
+        "model": job.model,
+        "language": job.language,
+        "adapter_options": job.adapter_options,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+        "started_at": job.started_at,
+        "finished_at": job.finished_at,
+        "expires_at": job.expires_at,
+        "duration_seconds": job.duration_seconds,
+        "cancel_requested": job.cancel_requested,
+        "progress": {
+            "completed_chunks": job.completed_chunks,
+            "total_chunks": job.total_chunks,
+        },
+        "completed_chunks": job.completed_chunks,
+        "total_chunks": job.total_chunks,
+        "result": job.result,
+        "error": error,
+    }
+
+
+def _job_not_found() -> ApiError:
+    return ApiError(
+        404,
+        "The requested job does not exist.",
+        code="job_not_found",
+        param="job_id",
+    )
+
+
+def register_job_routes(v1: APIRouter) -> None:
+    @v1.post("/jobs", status_code=202)
+    async def create_job(
+        request: Request,
+        principal: Annotated[ApiPrincipal, Depends(require_api_key)],
+    ) -> JSONResponse:
+        settings = get_settings(request)
+        registry = get_registry(request)
+        store = get_job_store(request)
+        manager = get_job_manager(request)
+        upload_file: UploadFile | None = None
+        job_id = uuid.uuid4().hex
+        work_directory = job_work_directory(settings.state_directory, job_id)
+        reserved = False
+        created = False
+        try:
+            submission = await _parse_submission(request)
+            upload_file = submission.upload
+            adapter_options = parse_adapter_options_value(
+                submission.adapter_options_raw
+            )
+            resolved_model = resolve_request_model(
+                registry, principal, submission.model_reference
+            )
+            request.state.model_id = resolved_model.id
+            language_hint = validate_language_hint(resolved_model, submission.language)
+            validate_requested_capabilities(
+                resolved_model,
+                timestamp_granularities=["segment"],
+                diarization=False,
+                diarize=False,
+                task="transcribe",
+                translation=False,
+            )
+            if resolved_model.path is None:
+                raise ApiError(
+                    500,
+                    "The selected model has no configured path.",
+                    error_type="server_error",
+                    code="model_misconfigured",
+                )
+
+            limits = settings.gateway.limits
+            manager.reserve_job_directory(job_id)
+            reserved = True
+            work_directory.mkdir(parents=True, exist_ok=False)
+            upload_path = work_directory / (
+                f"upload{safe_suffix(submission.filename)}"
+            )
+            if submission.kind == "file":
+                if upload_file is None:
+                    raise ApiError(
+                        422,
+                        "The multipart file field is required.",
+                        code="missing_file",
+                        param="file",
+                    )
+                await save_upload(upload_file, upload_path, limits.max_upload_bytes)
+            elif submission.kind == "base64":
+                if submission.base64_data is None:
+                    raise ApiError(
+                        422,
+                        "Base64 audio data is required.",
+                        code="missing_audio",
+                        param="audio",
+                    )
+                max_base64 = min(limits.max_base64_bytes, limits.max_upload_bytes)
+                decoded = decode_base64_audio(
+                    submission.base64_data,
+                    max_bytes=max_base64,
+                    param=submission.audio_param,
+                )
+                await asyncio.to_thread(upload_path.write_bytes, decoded)
+            else:
+                if submission.url is None:
+                    raise ApiError(
+                        422,
+                        "An audio URL is required.",
+                        code="missing_audio",
+                        param="url",
+                    )
+                await fetch_allowed_url(
+                    submission.url,
+                    upload_path,
+                    settings=settings.gateway.url_fetch,
+                    max_bytes=limits.max_upload_bytes,
+                )
+
+            await validate_job_audio_duration(
+                upload_path,
+                max_duration_seconds=limits.max_duration_seconds,
+                param=submission.audio_param,
+            )
+            record = store.create_job(
+                job_id=job_id,
+                owner=principal.label,
+                model=resolved_model.id,
+                language=language_hint,
+                adapter_options=adapter_options,
+                created_at=manager.now(),
+                upload_path=str(upload_path),
+            )
+            created = True
+            manager.notify()
+            logger.info(
+                "job.queued",
+                extra={
+                    "event": "job.queued",
+                    "job_id": job_id,
+                    "model_id": resolved_model.id,
+                    "api_key_label": principal.label,
+                },
+            )
+            return JSONResponse(status_code=202, content=serialize_job(record))
+        finally:
+            if upload_file is not None:
+                await upload_file.close()
+            if not created:
+                shutil.rmtree(work_directory, ignore_errors=True)
+            if reserved:
+                manager.release_job_directory(job_id)
+
+    @v1.get("/jobs")
+    async def list_jobs(
+        request: Request,
+        principal: Annotated[ApiPrincipal, Depends(require_api_key)],
+        status: str | None = None,
+        model: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> dict[str, Any]:
+        store = get_job_store(request)
+        status_filter: JobStatus | None = None
+        if status is not None:
+            try:
+                status_filter = JobStatus(status.strip().lower())
+            except ValueError:
+                allowed = ", ".join(item.value for item in JobStatus)
+                raise ApiError(
+                    422,
+                    f"Invalid job status {status!r}. Allowed values: {allowed}.",
+                    code="invalid_status",
+                    param="status",
+                ) from None
+        model_filter: str | None = None
+        if model is not None:
+            stripped = model.strip()
+            if stripped:
+                resolved = get_registry(request).resolve(stripped)
+                model_filter = resolved.id if resolved is not None else stripped
+            else:
+                model_filter = ""
+        records, total = store.list_jobs(
+            owner=principal.label,
+            status=status_filter,
+            model=model_filter,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "object": "list",
+            "data": [serialize_job(record) for record in records],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(records) < total,
+        }
+
+    @v1.get("/jobs/{job_id}")
+    async def get_job(
+        job_id: str,
+        request: Request,
+        principal: Annotated[ApiPrincipal, Depends(require_api_key)],
+    ) -> dict[str, Any]:
+        record = get_job_store(request).get_job_for_owner(job_id, principal.label)
+        if record is None:
+            raise _job_not_found()
+        return serialize_job(record)
+
+    @v1.post("/jobs/{job_id}/cancel")
+    async def cancel_job(
+        job_id: str,
+        request: Request,
+        principal: Annotated[ApiPrincipal, Depends(require_api_key)],
+    ) -> dict[str, Any]:
+        settings = get_settings(request)
+        manager = get_job_manager(request)
+        outcome = get_job_store(request).cancel_job(
+            job_id,
+            owner=principal.label,
+            now=manager.now(),
+            retention_seconds=settings.gateway.jobs.retention_seconds,
+        )
+        if outcome is None:
+            raise _job_not_found()
+        if outcome.action == "queued_cancelled":
+            manager.discard_job_directory(job_id)
+        return serialize_job(outcome.job)
+
+    @v1.delete("/jobs/{job_id}", status_code=204)
+    async def delete_job(
+        job_id: str,
+        request: Request,
+        principal: Annotated[ApiPrincipal, Depends(require_api_key)],
+    ) -> Response:
+        manager = get_job_manager(request)
+        store = get_job_store(request)
+        record = store.get_job_for_owner(job_id, principal.label)
+        if record is None:
+            raise _job_not_found()
+        manager.discard_job_directory(job_id)
+        deleted = store.delete_job(job_id, owner=principal.label)
+        if deleted is None:
+            raise _job_not_found()
+        return Response(status_code=204)
+
+
+async def _parse_submission(request: Request) -> ParsedSubmission:
+    content_type = (
+        (request.headers.get("content-type") or "")
+        .split(";", 1)[0]
+        .strip()
+        .lower()
+    )
+    if content_type == "application/json":
+        return await _parse_json_submission(request)
+    if content_type in {"multipart/form-data", "application/x-www-form-urlencoded"}:
+        return await _parse_form_submission(request)
+    raise ApiError(
+        415,
+        "POST /v1/jobs requires multipart/form-data or application/json.",
+        code="unsupported_media_type",
+    )
+
+
+async def _parse_form_submission(request: Request) -> ParsedSubmission:
+    try:
+        form = await request.form()
+    except Exception:
+        raise ApiError(
+            422,
+            "Invalid multipart form body.",
+            code="invalid_request",
+        ) from None
+    file_value = form.get("file")
+    if not isinstance(file_value, StarletteUploadFile):
+        raise ApiError(
+            422,
+            "The multipart file field is required.",
+            code="missing_file",
+            param="file",
+        )
+    upload = cast(UploadFile, file_value)
+    try:
+        raw_model = form.get("model")
+        model_reference = raw_model if isinstance(raw_model, str) else ""
+        raw_language = form.get("language")
+        if raw_language is None:
+            language: str | None = None
+        elif isinstance(raw_language, str):
+            language = raw_language
+        else:
+            raise ApiError(
+                422,
+                "language must be a string.",
+                code="invalid_language",
+                param="language",
+            )
+        adapter_options_raw: object = form.get("adapter_options")
+        return ParsedSubmission(
+            model_reference=model_reference,
+            language=language,
+            adapter_options_raw=adapter_options_raw,
+            kind="file",
+            audio_param="file",
+            upload=upload,
+            filename=upload.filename,
+        )
+    except BaseException:
+        await upload.close()
+        raise
+
+
+async def _parse_json_submission(request: Request) -> ParsedSubmission:
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        raise ApiError(
+            422,
+            "The request body must be valid JSON.",
+            code="invalid_request",
+        ) from None
+    if not isinstance(payload, dict):
+        raise ApiError(
+            422,
+            "The JSON request body must be an object.",
+            code="invalid_request",
+        )
+    raw_model = payload.get("model")
+    model_reference = raw_model if isinstance(raw_model, str) else ""
+    raw_language = payload.get("language")
+    if raw_language is not None and not isinstance(raw_language, str):
+        raise ApiError(
+            422,
+            "language must be a string.",
+            code="invalid_language",
+            param="language",
+        )
+    kind, audio_param, filename, base64_data, url = _extract_json_audio(payload)
+    return ParsedSubmission(
+        model_reference=model_reference,
+        language=raw_language,
+        adapter_options_raw=payload.get("adapter_options"),
+        kind=kind,
+        audio_param=audio_param,
+        filename=filename,
+        base64_data=base64_data,
+        url=url,
+    )
+
+
+def _extract_json_audio(
+    payload: dict[str, Any],
+) -> tuple[AudioKind, str, str | None, str | None, str | None]:
+    base64_candidates: list[tuple[str, object]] = []
+    url_candidates: list[tuple[str, object]] = []
+    filename = payload.get("filename") if isinstance(payload.get("filename"), str) else None
+
+    for key in ("audio_base64", "base64", "audio_data"):
+        if key in payload and payload[key] is not None:
+            base64_candidates.append((key, payload[key]))
+    for key in ("audio_url", "url"):
+        if key in payload and payload[key] is not None:
+            url_candidates.append((key, payload[key]))
+
+    if "audio" in payload and payload["audio"] is not None:
+        audio_value = payload["audio"]
+        if isinstance(audio_value, dict):
+            nested_filename = audio_value.get("filename")
+            if filename is None and isinstance(nested_filename, str):
+                filename = nested_filename
+            for key in ("base64", "data", "content", "audio_base64"):
+                if key in audio_value and audio_value[key] is not None:
+                    base64_candidates.append((key, audio_value[key]))
+            for key in ("url", "audio_url"):
+                if key in audio_value and audio_value[key] is not None:
+                    url_candidates.append((key, audio_value[key]))
+        elif isinstance(audio_value, str):
+            lowered = audio_value.lstrip().lower()
+            if lowered.startswith("http://") or lowered.startswith("https://"):
+                url_candidates.append(("audio", audio_value))
+            else:
+                base64_candidates.append(("audio", audio_value))
+        else:
+            raise ApiError(
+                422,
+                "audio must be a base64 string, a data URL, a URL, or an object.",
+                code="invalid_audio",
+                param="audio",
+            )
+
+    if base64_candidates and url_candidates:
+        raise ApiError(
+            422,
+            "Provide audio as either base64 or a URL, not both.",
+            code="ambiguous_audio",
+            param="audio",
+        )
+    if len(base64_candidates) > 1:
+        raise ApiError(
+            422,
+            "Provide only one base64 audio field.",
+            code="ambiguous_audio",
+            param="audio",
+        )
+    if len(url_candidates) > 1:
+        raise ApiError(
+            422,
+            "Provide only one audio URL field.",
+            code="ambiguous_audio",
+            param="url",
+        )
+    if base64_candidates:
+        field_name, raw_value = base64_candidates[0]
+        if not isinstance(raw_value, str):
+            raise ApiError(
+                422,
+                f"{field_name} must be a base64 string.",
+                code="invalid_base64",
+                param=field_name,
+            )
+        return "base64", field_name, filename, raw_value, None
+    if url_candidates:
+        field_name, raw_value = url_candidates[0]
+        if not isinstance(raw_value, str):
+            raise ApiError(
+                422,
+                f"{field_name} must be a URL string.",
+                code="invalid_url",
+                param=field_name,
+            )
+        return "url", field_name, filename, None, raw_value
+    raise ApiError(
+        422,
+        "Audio input is required as base64 or an allowlisted URL.",
+        code="missing_audio",
+        param="audio",
+    )
+
+
+__all__ = ["register_job_routes", "serialize_job"]

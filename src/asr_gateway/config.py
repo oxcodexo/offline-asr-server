@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hmac
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Self
+from typing import Any, Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import (
     AnyHttpUrl,
@@ -36,6 +37,12 @@ from asr_gateway.vad import (
 )
 
 DEFAULT_RATE_LIMIT_PER_MINUTE = 60
+DEFAULT_MAX_DURATION_SECONDS = 2 * 60 * 60
+DEFAULT_MAX_BASE64_BYTES = 10 * 1024 * 1024
+DEFAULT_JOB_RETENTION_SECONDS = 7 * 24 * 60 * 60
+DEFAULT_JOB_CLEANUP_INTERVAL_SECONDS = 60.0
+DEFAULT_URL_FETCH_TIMEOUT_SECONDS = 30.0
+DEFAULT_URL_MAX_REDIRECTS = 0
 
 
 class ConfigError(Exception):
@@ -81,6 +88,114 @@ class LimitSettings(BaseModel):
 
     sync_max_duration_seconds: float = Field(default=120.0, gt=0)
     max_upload_bytes: int = Field(default=200 * 1024 * 1024, gt=0)
+    max_duration_seconds: float = Field(default=DEFAULT_MAX_DURATION_SECONDS, gt=0)
+    max_base64_bytes: int = Field(default=DEFAULT_MAX_BASE64_BYTES, gt=0)
+
+
+class JobsSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    retention_seconds: float = Field(default=DEFAULT_JOB_RETENTION_SECONDS, gt=0)
+    cleanup_interval_seconds: float = Field(
+        default=DEFAULT_JOB_CLEANUP_INTERVAL_SECONDS, gt=0
+    )
+
+
+class UrlAllowlistEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    scheme: Literal["http", "https"]
+    host: str = Field(min_length=1)
+    port: int = Field(ge=1, le=65535)
+
+    @field_validator("host")
+    @classmethod
+    def normalize_host(cls, value: str) -> str:
+        host = value.strip().lower()
+        if not host:
+            raise ValueError("URL allowlist host must not be empty")
+        return host
+
+
+def _default_port_for_scheme(scheme: str) -> int:
+    if scheme == "http":
+        return 80
+    if scheme == "https":
+        return 443
+    raise ValueError(f"unsupported URL scheme {scheme!r}; use http or https")
+
+
+def _parse_allowlist_entry(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError("URL allowlist entry must not be empty")
+        parsed = urlsplit(raw)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"}:
+            raise ValueError(
+                f"URL allowlist entry {value!r} must use an http or https scheme"
+            )
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError(
+                f"URL allowlist entry {value!r} must not include credentials"
+            )
+        if parsed.hostname is None:
+            raise ValueError(f"URL allowlist entry {value!r} must include a host")
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            raise ValueError(
+                f"URL allowlist entry {value!r} must be an origin without a path, "
+                "query, or fragment"
+            )
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"URL allowlist entry {value!r} has an invalid port") from exc
+        return {
+            "scheme": scheme,
+            "host": parsed.hostname,
+            "port": port if port is not None else _default_port_for_scheme(scheme),
+        }
+    if isinstance(value, Mapping):
+        raw_map = dict(value)
+        allowed_keys = {"scheme", "host", "port"}
+        unknown = sorted(set(raw_map) - allowed_keys)
+        if unknown:
+            names = ", ".join(repr(name) for name in unknown)
+            raise ValueError(f"URL allowlist entry has unknown field(s): {names}")
+        if "scheme" not in raw_map or "host" not in raw_map:
+            raise ValueError("URL allowlist entry requires scheme and host")
+        raw_scheme = raw_map["scheme"]
+        if not isinstance(raw_scheme, str):
+            raise ValueError("URL allowlist entry scheme must be a string")
+        scheme = raw_scheme.strip().lower()
+        raw_host = raw_map["host"]
+        if not isinstance(raw_host, str):
+            raise ValueError("URL allowlist entry host must be a string")
+        port = raw_map.get("port")
+        if port is None:
+            port = _default_port_for_scheme(scheme)
+        return {"scheme": scheme, "host": raw_host, "port": port}
+    raise ValueError(
+        "URL allowlist entries must be origin strings or { scheme, host, port } tables"
+    )
+
+
+class UrlFetchSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    allowlist: list[UrlAllowlistEntry] = Field(default_factory=list)
+    timeout_seconds: float = Field(default=DEFAULT_URL_FETCH_TIMEOUT_SECONDS, gt=0)
+    max_redirects: int = Field(default=DEFAULT_URL_MAX_REDIRECTS, ge=0)
+
+    @field_validator("allowlist", mode="before")
+    @classmethod
+    def parse_allowlist(cls, value: Any) -> list[Any]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("URL allowlist must be a list of entries")
+        return [_parse_allowlist_entry(item) for item in value]
 
 
 class WorkerSettings(BaseModel):
@@ -122,6 +237,8 @@ class GatewaySettings(BaseModel):
     limits: LimitSettings = Field(default_factory=LimitSettings)
     worker: WorkerSettings = Field(default_factory=WorkerSettings)
     supervisor: SupervisorClientSettings = Field(default_factory=SupervisorClientSettings)
+    jobs: JobsSettings = Field(default_factory=JobsSettings)
+    url_fetch: UrlFetchSettings = Field(default_factory=UrlFetchSettings)
     vad: VadSettings = Field(default_factory=VadSettings)
     manifest: ManifestSettings
 
@@ -328,6 +445,7 @@ def _prepare_state_directory(directory: Path) -> None:
     try:
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "requests").mkdir(exist_ok=True)
+        (directory / "jobs").mkdir(exist_ok=True)
         probe = directory / f".asr-write-check-{os.getpid()}"
         probe.write_text("", encoding="utf-8")
         probe.unlink()

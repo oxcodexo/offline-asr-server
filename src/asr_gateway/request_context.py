@@ -7,6 +7,8 @@ from typing import cast
 from fastapi import Request
 
 from asr_gateway.config import Settings
+from asr_gateway.job_manager import JobManager
+from asr_gateway.job_store import JobStore
 from asr_gateway.manifest import ModelRegistry
 from asr_gateway.rate_limit import RateLimiter
 from asr_gateway.vad import VoiceActivityDetector
@@ -40,6 +42,14 @@ def get_rate_limiter(request: Request) -> RateLimiter:
 
 def get_request_id(request: Request) -> str:
     return cast(str, request.state.request_id)
+
+
+def get_job_store(request: Request) -> JobStore:
+    return cast(JobStore, request.app.state.job_store)
+
+
+def get_job_manager(request: Request) -> JobManager:
+    return cast(JobManager, request.app.state.job_manager)
 
 
 def request_log_extra(request: Request, event: str) -> dict[str, object]:
