@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import quote
 
 import httpx
@@ -123,30 +123,11 @@ class SupervisorClient:
                 lease_id=payload.lease_id,
                 started=payload.started,
             )
-        message = _error_message(response)
-        code = _error_code(response) or "worker_startup_failed"
-        if response.status_code == 503:
-            raise WorkerStartupFailed(
-                message or f"supervisor could not start a worker for model {model_id!r}",
-                code=code,
-                retry_after=_retry_after(response),
-            )
-        if response.status_code in (401, 403):
-            raise SupervisorUnavailable("supervisor rejected the gateway internal token")
-        if response.status_code == 404:
-            raise WorkerStartupFailed(
-                message or f"model {model_id!r} is not configured in the supervisor",
-                code="model_not_found",
-                retry_after=5,
-            )
-        if response.status_code >= 500:
-            raise WorkerStartupFailed(
-                message or "supervisor failed to ensure the worker",
-                code=code,
-                retry_after=_retry_after(response),
-            )
-        raise SupervisorUnavailable(
-            message or f"supervisor rejected ensure request with HTTP {response.status_code}"
+        _raise_worker_error(
+            response,
+            model_id=model_id,
+            server_message="supervisor failed to ensure the worker",
+            action="ensure request",
         )
 
     async def release_worker(
@@ -186,19 +167,6 @@ class SupervisorClient:
             _error_message(response)
             or f"supervisor worker listing failed with HTTP {response.status_code}"
         )
-
-    async def get_worker(
-        self, model_id: str, request_id: str | None = None
-    ) -> SupervisorWorkerStatus:
-        path = f"/v1/workers/{quote(model_id, safe='')}"
-        status = await self._worker_action(
-            "GET",
-            path,
-            model_id=model_id,
-            request_id=request_id,
-            timeout=min(self._request_timeout_seconds, 10.0),
-        )
-        return status
 
     async def preload_worker(
         self, model_id: str, request_id: str | None = None
@@ -251,31 +219,11 @@ class SupervisorClient:
                     "supervisor worker response model_id did not match the request"
                 )
             return status
-        message = _error_message(response)
-        code = _error_code(response) or "worker_startup_failed"
-        if response.status_code == 503:
-            raise WorkerStartupFailed(
-                message or f"supervisor could not start a worker for model {model_id!r}",
-                code=code,
-                retry_after=_retry_after(response),
-            )
-        if response.status_code == 404:
-            raise WorkerStartupFailed(
-                message or f"model {model_id!r} is not configured in the supervisor",
-                code="model_not_found",
-                retry_after=5,
-            )
-        if response.status_code in (401, 403):
-            raise SupervisorUnavailable("supervisor rejected the gateway internal token")
-        if response.status_code >= 500:
-            raise WorkerStartupFailed(
-                message or "supervisor worker action failed",
-                code=code,
-                retry_after=_retry_after(response),
-            )
-        raise SupervisorUnavailable(
-            message
-            or f"supervisor rejected worker action with HTTP {response.status_code}"
+        _raise_worker_error(
+            response,
+            model_id=model_id,
+            server_message="supervisor worker action failed",
+            action="worker action",
         )
 
     async def readiness(self) -> ControlPlaneHealth:
@@ -302,6 +250,40 @@ class SupervisorClient:
                 detail="unhealthy models: " + ", ".join(payload.unhealthy_models),
             )
         return ControlPlaneHealth(ready=False, detail="supervisor is degraded")
+
+
+def _raise_worker_error(
+    response: httpx.Response,
+    *,
+    model_id: str,
+    server_message: str,
+    action: str,
+) -> NoReturn:
+    message = _error_message(response)
+    code = _error_code(response) or "worker_startup_failed"
+    if response.status_code == 503:
+        raise WorkerStartupFailed(
+            message or f"supervisor could not start a worker for model {model_id!r}",
+            code=code,
+            retry_after=_retry_after(response),
+        )
+    if response.status_code == 404:
+        raise WorkerStartupFailed(
+            message or f"model {model_id!r} is not configured in the supervisor",
+            code="model_not_found",
+            retry_after=5,
+        )
+    if response.status_code in (401, 403):
+        raise SupervisorUnavailable("supervisor rejected the gateway internal token")
+    if response.status_code >= 500:
+        raise WorkerStartupFailed(
+            message or server_message,
+            code=code,
+            retry_after=_retry_after(response),
+        )
+    raise SupervisorUnavailable(
+        message or f"supervisor rejected {action} with HTTP {response.status_code}"
+    )
 
 
 def _error_field(response: httpx.Response, field: str) -> str | None:

@@ -192,7 +192,7 @@ class ModelRegistry:
         return self._by_reference.get(reference)
 
 
-def load_manifest(path: Path) -> Manifest:
+def load_manifest(path: Path, *, log_warnings: bool = True) -> Manifest:
     try:
         raw = read_toml(path, "model manifest")
     except TomlFileError as exc:
@@ -205,8 +205,11 @@ def load_manifest(path: Path) -> Manifest:
             f"invalid model manifest {path}: {format_validation_errors(exc)}"
         ) from None
 
-    for warning in validate_manifest(manifest):
-        logger.warning(warning, extra={"event": "manifest.warning", "error": warning})
+    if log_warnings:
+        for warning in validate_manifest(manifest):
+            logger.warning(warning, extra={"event": "manifest.warning", "error": warning})
+    else:
+        validate_manifest(manifest)
     return manifest
 
 

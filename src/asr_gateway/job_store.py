@@ -13,11 +13,12 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
-SCHEMA_VERSION = 2
+JOBS_DATABASE_NAME = "jobs.sqlite3"
+SCHEMA_VERSION = 3
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 
 _JOB_COLUMNS = (
-    "id, owner, model, language, adapter_options, status, cancel_requested, "
+    "id, request_id, owner, model, language, adapter_options, status, cancel_requested, "
     "created_at, updated_at, started_at, finished_at, expires_at, duration_seconds, "
     "upload_path, normalized_path, result_json, error_code, error_message"
 )
@@ -90,6 +91,7 @@ class JobRecord:
     error_message: str | None
     completed_chunks: int = 0
     total_chunks: int = 0
+    request_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -182,9 +184,17 @@ _MIGRATION_2 = (
     """,
 )
 
+_MIGRATION_3 = (
+    """
+    ALTER TABLE jobs
+        ADD COLUMN request_id TEXT
+    """,
+)
+
 MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (1, _MIGRATION_1),
     (2, _MIGRATION_2),
+    (3, _MIGRATION_3),
 )
 
 
@@ -199,6 +209,7 @@ class JobStore:
         self._path = path
         self._lock = threading.RLock()
         self._connection: sqlite3.Connection | None = None
+        self._opened = False
 
     @property
     def path(self) -> Path:
@@ -230,6 +241,7 @@ class JobStore:
             connection.close()
             raise
         self._connection = connection
+        self._opened = True
         return connection
 
     def _migrate(self, connection: sqlite3.Connection) -> None:
@@ -259,10 +271,15 @@ class JobStore:
             try:
                 if self._connection is not None:
                     if not self._path.is_file():
+                        with suppress(sqlite3.Error):
+                            self._connection.close()
+                        self._connection = None
                         return False
                     self._connection.execute("PRAGMA user_version").fetchone()
                     return True
                 if not self._path.exists():
+                    if self._opened:
+                        return False
                     parent = self._path.parent
                     return parent.is_dir() and os.access(
                         parent, os.R_OK | os.W_OK | os.X_OK
@@ -351,6 +368,7 @@ class JobStore:
         result = json.loads(result_raw) if result_raw else None
         return JobRecord(
             id=str(row["id"]),
+            request_id=row["request_id"],
             owner=str(row["owner"]),
             model=str(row["model"]),
             language=row["language"],
@@ -392,14 +410,17 @@ class JobStore:
         adapter_options: dict[str, Any],
         created_at: float,
         upload_path: str,
+        request_id: str | None = None,
     ) -> JobRecord:
         with self._transaction() as connection:
             connection.execute(
-                "INSERT INTO jobs (id, owner, model, language, adapter_options, "
-                "status, cancel_requested, created_at, updated_at, upload_path) "
-                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                "INSERT INTO jobs (id, request_id, owner, model, language, "
+                "adapter_options, status, cancel_requested, created_at, updated_at, "
+                "upload_path) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
                 (
                     job_id,
+                    request_id,
                     owner,
                     model,
                     language,
@@ -840,6 +861,7 @@ __all__ = [
     "JobRecord",
     "JobStatus",
     "JobStore",
+    "JOBS_DATABASE_NAME",
     "MIGRATIONS",
     "SCHEMA_VERSION",
     "TERMINAL_STATUSES",

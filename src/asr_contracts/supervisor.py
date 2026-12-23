@@ -7,6 +7,13 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 WorkerState = Literal["stopped", "starting", "running", "unhealthy", "stopping"]
+WORKER_STATES: tuple[WorkerState, ...] = (
+    "stopped",
+    "starting",
+    "running",
+    "unhealthy",
+    "stopping",
+)
 
 
 class SupervisorWorkerStatus(BaseModel):

@@ -59,7 +59,7 @@ _SECRETS_LOCK = threading.Lock()
 def register_secret(value: str | None) -> None:
     """Register a secret value so it is scrubbed from all JSON log output."""
 
-    if not value or len(value) < 3:
+    if not value:
         return
     with _SECRETS_LOCK:
         _REGISTERED_SECRETS.add(value)

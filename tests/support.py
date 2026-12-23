@@ -411,10 +411,14 @@ def submit_job(
     *,
     model_id: str = "fake-echo",
     timeout: float = 10.0,
+    request_id: str | None = None,
 ) -> httpx.Response:
+    headers = dict(API_HEADERS)
+    if request_id is not None:
+        headers["X-Request-ID"] = request_id
     return httpx.post(
         f"{base_url}/v1/jobs",
-        headers=API_HEADERS,
+        headers=headers,
         files={"file": (audio.name, audio.read_bytes(), "audio/wav")},
         data={"model": model_id},
         timeout=timeout,

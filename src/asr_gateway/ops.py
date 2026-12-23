@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.middleware.base import RequestResponseEndpoint
 
+from asr_contracts.http import resolve_request_id
+from asr_contracts.supervisor import WORKER_STATES
 from asr_gateway.config import Settings
-from asr_gateway.job_store import JobStore
+from asr_gateway.job_store import JOBS_DATABASE_NAME, JobStore
+from asr_gateway.manifest import ManifestError, load_manifest
 from asr_gateway.metrics import Metrics
 from asr_gateway.observability import RecentErrorStore
+from asr_gateway.request_context import request_log_extra
 from asr_gateway.scheduler import SchedulerRegistry
 from asr_gateway.worker_router import WorkerRouter
 
-WORKER_STATES = ("stopped", "starting", "running", "unhealthy", "stopping")
+logger = logging.getLogger("asr_gateway.ops")
 
 
 def create_ops_app(
@@ -52,6 +61,36 @@ def create_ops_app(
     app.state.schedulers = schedulers
     app.state.job_store = job_store
     app.state.recent_errors = recent_errors
+
+    @app.middleware("http")
+    async def ops_request_context(
+        request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
+        request_id = resolve_request_id(request.headers.get("x-request-id"))
+        request.state.request_id = request_id
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception(
+                "ops.request.failed",
+                extra={
+                    **request_log_extra(request, "ops.request.failed"),
+                    "status_code": 500,
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                },
+            )
+            raise
+        response.headers["X-Request-ID"] = request_id
+        extra = request_log_extra(request, "ops.request.completed")
+        extra.update(
+            {
+                "status_code": response.status_code,
+                "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+            }
+        )
+        logger.info("ops.request.completed", extra=extra)
+        return response
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
@@ -107,46 +146,49 @@ def _state_directory_ready(directory: Path) -> bool:
     return directory.is_dir() and os.access(directory, os.R_OK | os.W_OK | os.X_OK)
 
 
-def _database_ready(settings: Settings, job_store: JobStore | None) -> bool:
+@contextmanager
+def _job_store_for(
+    settings: Settings, job_store: JobStore | None
+) -> Iterator[JobStore]:
     if job_store is not None:
-        try:
-            return bool(job_store.health())
-        except Exception:
-            return False
-    store = JobStore(settings.state_directory / "jobs.sqlite3")
+        yield job_store
+        return
+    store = JobStore(settings.state_directory / JOBS_DATABASE_NAME)
     try:
-        return bool(store.health())
-    except Exception:
-        return False
+        yield store
     finally:
         store.close()
 
 
-def _manifest_ready(settings: Settings) -> bool:
+def _database_ready(settings: Settings, job_store: JobStore | None) -> bool:
     try:
-        manifest = settings.manifest
-        if manifest is None:
-            return False
-        return settings.gateway.manifest.path.is_file()
-    except OSError:
+        with _job_store_for(settings, job_store) as store:
+            return bool(store.health())
+    except Exception:
         return False
+
+
+def _manifest_ready(settings: Settings) -> bool:
+    manifest = settings.manifest
+    if manifest is None:
+        return False
+    try:
+        reloaded = load_manifest(
+            settings.gateway.manifest.path, log_warnings=False
+        )
+    except (ManifestError, OSError):
+        return False
+    return reloaded == manifest
 
 
 def _job_counts(
     settings: Settings, job_store: JobStore | None
 ) -> dict[str, int] | None:
-    if job_store is not None:
-        try:
-            return job_store.count_by_status()
-        except Exception:
-            return None
-    store = JobStore(settings.state_directory / "jobs.sqlite3")
     try:
-        return store.count_by_status()
+        with _job_store_for(settings, job_store) as store:
+            return store.count_by_status()
     except Exception:
         return None
-    finally:
-        store.close()
 
 
 async def _worker_states(

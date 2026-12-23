@@ -28,14 +28,14 @@ from asr_gateway.config import (
     ApiPrincipal,
     Settings,
     load_settings,
-    register_settings_secrets,
+    register_secrets_values,
 )
 from asr_gateway.errors import ApiError, install_exception_handlers
 from asr_gateway.formats import Segment, render_srt, render_vtt
 from asr_gateway.ingest import prepare_audio, safe_suffix, save_upload
 from asr_gateway.job_manager import JobManager
 from asr_gateway.job_routes import register_job_routes
-from asr_gateway.job_store import JobStore
+from asr_gateway.job_store import JOBS_DATABASE_NAME, JobStore
 from asr_gateway.manifest import ModelRegistry
 from asr_gateway.metrics import Metrics
 from asr_gateway.middleware import install_request_context_middleware
@@ -95,7 +95,7 @@ def create_app_from_settings(
     vad_detector: VoiceActivityDetector | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
-    register_settings_secrets(settings)
+    register_secrets_values(settings.secrets)
 
     @asynccontextmanager
     async def lifespan(lifespan_app: FastAPI) -> AsyncIterator[None]:
@@ -144,7 +144,7 @@ def create_app_from_settings(
         settings.manifest.models,
         max_queued_jobs_per_model=settings.gateway.jobs.max_queued_jobs_per_model,
     )
-    app.state.job_store = JobStore(settings.state_directory / "jobs.sqlite3")
+    app.state.job_store = JobStore(settings.state_directory / JOBS_DATABASE_NAME)
     app.state.job_manager = JobManager(
         settings=settings,
         store=app.state.job_store,

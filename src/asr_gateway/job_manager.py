@@ -21,6 +21,7 @@ from asr_contracts import (
     WorkerTranscribeRequest,
     WorkerTranscribeResponse,
 )
+from asr_contracts.http import MAX_REQUEST_ID_LENGTH
 from asr_gateway.audio import AudioProbeError, probe_duration
 from asr_gateway.chunking import build_chunks
 from asr_gateway.config import Settings
@@ -63,6 +64,23 @@ class ChunkFailure:
     code: str
     message: str
     retryable: bool
+
+
+def _chunk_request_id(
+    job: JobRecord, chunk: JobChunkRecord, attempts: int
+) -> str:
+    """Derive a unique worker request ID that retains the originating request ID."""
+
+    base = f"{job.id}-{chunk.chunk_id}-{attempts}"
+    if not job.request_id:
+        return base
+    combined = f"{base}-{job.request_id}"
+    if len(combined) <= MAX_REQUEST_ID_LENGTH:
+        return combined
+    available = MAX_REQUEST_ID_LENGTH - len(base) - 1
+    if available > 0:
+        return f"{base}-{job.request_id[:available]}"
+    return base[:MAX_REQUEST_ID_LENGTH]
 
 
 class _JobControl:
@@ -561,6 +579,7 @@ class JobManager:
                     "event": "job.processing_failed",
                     "job_id": job_id,
                     "model_id": job.model,
+                    "request_id": job.request_id,
                 },
             )
             await self._fail_job(
@@ -719,7 +738,7 @@ class JobManager:
                 )
             except JobNotFoundError:
                 return "deleted"
-            request_id = f"{job.id}-{chunk.chunk_id}-{attempts}"
+            request_id = _chunk_request_id(job, chunk, attempts)
             request = WorkerTranscribeRequest(
                 request_id=request_id,
                 model=WorkerModel(id=model.id, path=str(model.path)),
@@ -891,6 +910,7 @@ class JobManager:
                     "event": "job.succeeded",
                     "job_id": job.id,
                     "model_id": model.id,
+                    "request_id": job.request_id,
                     "audio_duration_ms": round(duration_seconds * 1000, 3),
                 },
             )
@@ -923,6 +943,7 @@ class JobManager:
             error_message=message,
         )
         if finished:
+            effective_request_id = current.request_id or request_id
             if self._metrics is not None:
                 self._metrics.record_job_failure(current.model)
             if self._recent_errors is not None:
@@ -931,7 +952,7 @@ class JobManager:
                     message=message,
                     model_id=current.model,
                     job_id=job_id,
-                    request_id=request_id,
+                    request_id=effective_request_id,
                 )
             started_at = current.started_at or current.created_at
             logger.warning(
@@ -940,7 +961,7 @@ class JobManager:
                     "event": "job.failed",
                     "job_id": job_id,
                     "model_id": current.model,
-                    "request_id": request_id,
+                    "request_id": effective_request_id,
                     "error_code": code,
                     "error": message,
                     "duration_ms": round((now - started_at) * 1000, 3),
@@ -967,6 +988,7 @@ class JobManager:
                     "event": "job.cancelled",
                     "job_id": job_id,
                     "model_id": current.model,
+                    "request_id": current.request_id,
                 },
             )
 

@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import hmac
 import logging
-import re
 import time
-import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -16,7 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from asr_contracts.http import parse_bearer_token
+from asr_contracts.http import parse_bearer_token, resolve_request_id
 from asr_contracts.supervisor import (
     EnsureWorkerRequest,
     EnsureWorkerResponse,
@@ -48,7 +46,6 @@ from asr_supervisor.manager import (
 SERVICE_NAME = "asr-supervisor"
 SERVICE_VERSION = "0.1.0"
 COMPONENT = "supervisor"
-REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 logger = logging.getLogger("asr_supervisor.http")
 
@@ -175,11 +172,7 @@ def create_supervisor_app(
 
     @app.middleware("http")
     async def request_context_middleware(request: Request, call_next: Any) -> Any:
-        incoming = request.headers.get("x-request-id")
-        if incoming and REQUEST_ID_PATTERN.fullmatch(incoming):
-            request_id = incoming
-        else:
-            request_id = uuid.uuid4().hex
+        request_id = resolve_request_id(request.headers.get("x-request-id"))
         request.state.request_id = request_id
         path_parts = request.url.path.strip("/").split("/")
         if len(path_parts) >= 3 and path_parts[:2] == ["v1", "workers"]:

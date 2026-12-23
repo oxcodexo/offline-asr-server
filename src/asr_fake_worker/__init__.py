@@ -13,9 +13,7 @@ import asyncio
 import hmac
 import logging
 import os
-import re
 import time
-import uuid
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,25 +36,23 @@ from asr_contracts import (
     WorkerTranscribeRequest,
     WorkerTranscribeResponse,
 )
-from asr_contracts.http import http_error_code, parse_bearer_token
+from asr_contracts.http import (
+    http_error_code,
+    parse_bearer_token,
+    resolve_request_id,
+    validate_request_id,
+)
 from asr_fake_worker.logging_setup import configure_logging
 from asr_logging import register_secret
 
 WORKER_VERSION = "0.1.0"
 WORKER_NAME = "fake"
 COMPONENT = "worker-fake"
-REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 DEFAULT_DELAY_SECONDS = 0.0
 DEFAULT_FAILURE_STATUS = 500
 DEFAULT_FAILURE_MESSAGE = "fake worker injected failure"
 
 logger = logging.getLogger("asr_fake_worker")
-
-
-def _request_id(value: object) -> str | None:
-    if isinstance(value, str) and REQUEST_ID_PATTERN.fullmatch(value):
-        return value
-    return None
 
 
 class WorkerHttpError(Exception):
@@ -291,9 +287,9 @@ def create_fake_worker_app(
         request: Request, call_next: Any
     ) -> Any:
         started = time.perf_counter()
-        request.state.request_id = _request_id(
+        request.state.request_id = resolve_request_id(
             request.headers.get("x-request-id")
-        ) or uuid.uuid4().hex
+        )
         try:
             response = await call_next(request)
         except Exception:
@@ -378,8 +374,8 @@ def create_fake_worker_app(
     async def transcribe(
         body: WorkerTranscribeRequest, request: Request
     ) -> WorkerTranscribeResponse:
-        request.state.request_id = _request_id(body.request_id) or getattr(
-            request.state, "request_id", uuid.uuid4().hex
+        request.state.request_id = validate_request_id(body.request_id) or getattr(
+            request.state, "request_id", resolve_request_id(None)
         )
         request.state.model_id = body.model.id
         _validate_request(body)

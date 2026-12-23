@@ -186,9 +186,11 @@ The gateway ops listener exposes:
 - `GET /metrics` — unauthenticated Prometheus text format metrics: HTTP request
   counts and latency by endpoint/model/status, queue depth and in-flight calls
   per model and class, async job counts by state, worker states, cold-start
-  counts/durations, processed chunks, retries, and failure counters. Labels are
-  bounded to model IDs, states, classes, endpoints, and status codes — never
-  API keys, job IDs, or request IDs.
+  counts/durations (including admin-triggered preloads), processed chunks,
+  retries, and failure counters. Labels are bounded to model IDs, states,
+  classes, endpoints, and status codes — never API keys, job IDs, or request
+  IDs. Each response carries `X-Request-ID`, and ops requests are logged as
+  structured JSON without being counted in public HTTP metrics.
 
 Ops routes are served only by the separate `[ops]` listener, never on the
 public API listener. Compose healthchecks target the supervisor `/readyz` and

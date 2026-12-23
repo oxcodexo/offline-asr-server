@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import logging
-import re
 import time
-import uuid
 
 from fastapi import FastAPI, Request
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
+from asr_contracts.http import resolve_request_id
 from asr_gateway.errors import internal_error_response
 from asr_gateway.metrics import metric_endpoint_label
 from asr_gateway.observability import RecentErrorStore
@@ -18,19 +17,13 @@ from asr_gateway.request_context import request_log_extra
 
 logger = logging.getLogger("asr_gateway.http")
 
-REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-
 
 def install_request_context_middleware(app: FastAPI) -> None:
     @app.middleware("http")
     async def request_context(
         request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
-        incoming_request_id = request.headers.get("x-request-id")
-        if incoming_request_id and REQUEST_ID_PATTERN.fullmatch(incoming_request_id):
-            request_id = incoming_request_id
-        else:
-            request_id = uuid.uuid4().hex
+        request_id = resolve_request_id(request.headers.get("x-request-id"))
         request.state.request_id = request_id
         started = time.perf_counter()
         logger.info("request.started", extra=request_log_extra(request, "request.started"))

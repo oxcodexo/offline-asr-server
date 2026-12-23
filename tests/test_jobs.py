@@ -1851,7 +1851,7 @@ def test_job_store_migrations_state_machine_ownership_recovery_and_expiration(
     tmp_path: Path,
 ) -> None:
     store = JobStore(tmp_path / "jobs.sqlite3")
-    assert store.schema_version() == 2
+    assert store.schema_version() == 3
     upload = tmp_path / "upload.wav"
     upload.write_bytes(b"data")
 
@@ -1863,8 +1863,10 @@ def test_job_store_migrations_state_machine_ownership_recovery_and_expiration(
         adapter_options={"beam": 2},
         created_at=10.0,
         upload_path=str(upload),
+        request_id="origin-request-a",
     )
     assert job.status is JobStatus.QUEUED
+    assert job.request_id == "origin-request-a"
     assert job.adapter_options == {"beam": 2}
     assert job.completed_chunks == 0
     assert job.total_chunks == 0
@@ -1914,6 +1916,7 @@ def test_job_store_migrations_state_machine_ownership_recovery_and_expiration(
         adapter_options={},
         created_at=30.0,
         upload_path=str(upload),
+        request_id="origin-request-c",
     )
     store.transition("job-c", JobStatus.RUNNING, now=31.0)
     recovered = store.recover_interrupted_jobs(now=40.0)
@@ -1965,8 +1968,26 @@ def test_job_store_migrations_state_machine_ownership_recovery_and_expiration(
     store.close()
 
     reopened = JobStore(tmp_path / "jobs.sqlite3")
-    assert reopened.schema_version() == 2
+    assert reopened.schema_version() == 3
     persisted = reopened.get_job("job-c")
     assert persisted is not None
     assert persisted.status is JobStatus.QUEUED
+    assert persisted.request_id == "origin-request-c"
     reopened.close()
+
+
+def test_job_store_health_reports_lost_database_after_file_removal(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "jobs.sqlite3"
+    store = JobStore(path)
+    assert store.health() is True
+    assert not path.exists()
+    assert store.schema_version() == 3
+    assert store.health() is True
+    assert path.is_file()
+
+    path.unlink()
+    assert store.health() is False
+    assert store.health() is False
+    store.close()

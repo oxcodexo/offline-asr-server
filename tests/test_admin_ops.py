@@ -182,11 +182,19 @@ def live_stack(
 
 
 def _submit_job_with_key(
-    base_url: str, audio: Path, key: str, *, model_id: str = "fake-echo"
+    base_url: str,
+    audio: Path,
+    key: str,
+    *,
+    model_id: str = "fake-echo",
+    request_id: str | None = None,
 ) -> httpx.Response:
+    headers = {"Authorization": f"Bearer {key}"}
+    if request_id is not None:
+        headers["X-Request-ID"] = request_id
     return httpx.post(
         f"{base_url}/v1/jobs",
-        headers={"Authorization": f"Bearer {key}"},
+        headers=headers,
         files={"file": (audio.name, audio.read_bytes(), "audio/wav")},
         data={"model": model_id},
         timeout=10.0,
@@ -797,7 +805,12 @@ def test_admin_jobs_all_keys_pagination_filters_summaries_and_recent_errors(
             failure_message=f"bad audio {INTERNAL_TOKEN}",
         )
         try:
-            beta_job = _submit_job_with_key(stack.gateway_url, audio, beta_key)
+            beta_job = _submit_job_with_key(
+                stack.gateway_url,
+                audio,
+                beta_key,
+                request_id="beta-job-origin-request",
+            )
             assert beta_job.status_code == 202, beta_job.text
             beta_id = beta_job.json()["id"]
             failed_job = _wait_job_status(
@@ -920,6 +933,26 @@ def test_admin_jobs_all_keys_pagination_filters_summaries_and_recent_errors(
         assert invalid_status.status_code == 422
         assert invalid_status.json()["error"]["code"] == "invalid_status"
 
+        conflicting_filters = httpx.get(
+            f"{stack.gateway_url}/v1/admin/jobs",
+            params={"owner": "alpha", "api_key_label": "beta"},
+            headers=ADMIN_HEADERS,
+            timeout=5.0,
+            trust_env=False,
+        )
+        assert conflicting_filters.status_code == 422
+        assert conflicting_filters.json()["error"]["code"] == "invalid_filter"
+
+        matching_filters = httpx.get(
+            f"{stack.gateway_url}/v1/admin/jobs",
+            params={"owner": "alpha", "api_key_label": "alpha"},
+            headers=ADMIN_HEADERS,
+            timeout=5.0,
+            trust_env=False,
+        ).json()
+        assert matching_filters["total"] == 1
+        assert [item["id"] for item in matching_filters["data"]] == [alpha_id]
+
         bad_auth = httpx.get(
             f"{stack.gateway_url}/v1/models",
             headers={
@@ -971,7 +1004,7 @@ def test_admin_jobs_all_keys_pagination_filters_summaries_and_recent_errors(
         )
         assert job_error["code"] == "invalid_request"
         assert job_error["model_id"] == "fake-echo"
-        assert job_error["request_id"]
+        assert job_error["request_id"] == "beta-job-origin-request"
         assert "[REDACTED]" in job_error["message"]
         assert INTERNAL_TOKEN not in errors.text
         assert "fake worker transcribed" not in errors.text
@@ -1269,9 +1302,171 @@ def test_ops_metrics_after_traffic_and_readiness_database_failure(
         assert degraded_body["checks"]["database"] == "unavailable"
         assert degraded_body["checks"]["state"] == "ok"
         assert degraded_body["checks"]["manifest"] == "ok"
+        still_degraded = httpx.get(
+            f"{stack.ops_url}/readyz", timeout=5.0, trust_env=False
+        )
+        assert still_degraded.status_code == 503
+        assert still_degraded.json()["checks"]["database"] == "unavailable"
         live = httpx.get(f"{stack.ops_url}/healthz", timeout=5.0, trust_env=False)
         assert live.status_code == 200
         assert live.json() == {"status": "ok"}
+
+
+def test_admin_preload_records_cold_start_metrics_once(
+    tmp_path: Path, worker_url: str
+) -> None:
+    with live_stack(
+        tmp_path,
+        worker_url,
+        gateway_kwargs=_default_gateway_kwargs(),
+    ) as stack:
+        for _ in range(2):
+            preload = httpx.post(
+                f"{stack.gateway_url}/v1/admin/models/fake-echo/preload",
+                headers=ADMIN_HEADERS,
+                timeout=10.0,
+                trust_env=False,
+            )
+            assert preload.status_code == 200, preload.text
+            assert preload.json()["state"] == "running"
+
+        metrics_body = httpx.get(
+            f"{stack.ops_url}/metrics", timeout=5.0, trust_env=False
+        ).text
+        assert (
+            _metric_value(
+                metrics_body,
+                "asr_worker_cold_starts_total",
+                {"model": "fake-echo"},
+            )
+            == 1
+        )
+        assert (
+            _metric_value(
+                metrics_body,
+                "asr_worker_cold_start_duration_seconds_count",
+                {"model": "fake-echo"},
+            )
+            == 1
+        )
+
+        unload = httpx.post(
+            f"{stack.gateway_url}/v1/admin/models/fake-echo/unload",
+            headers=ADMIN_HEADERS,
+            timeout=10.0,
+            trust_env=False,
+        )
+        assert unload.status_code == 200, unload.text
+        assert unload.json()["state"] == "stopped"
+
+        preload_again = httpx.post(
+            f"{stack.gateway_url}/v1/admin/models/fake-echo/preload",
+            headers=ADMIN_HEADERS,
+            timeout=10.0,
+            trust_env=False,
+        )
+        assert preload_again.status_code == 200, preload_again.text
+        metrics_body = httpx.get(
+            f"{stack.ops_url}/metrics", timeout=5.0, trust_env=False
+        ).text
+        assert (
+            _metric_value(
+                metrics_body,
+                "asr_worker_cold_starts_total",
+                {"model": "fake-echo"},
+            )
+            == 2
+        )
+
+
+def test_ops_listener_assigns_request_ids_without_polluting_metrics(
+    tmp_path: Path,
+    worker_url: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging()
+    with live_stack(
+        tmp_path,
+        worker_url,
+        gateway_kwargs=_default_gateway_kwargs(),
+    ) as stack:
+        for path in ("/healthz", "/readyz", "/metrics"):
+            response = httpx.get(
+                f"{stack.ops_url}{path}", timeout=5.0, trust_env=False
+            )
+            assert response.status_code == 200, response.text
+            assert re.fullmatch(
+                r"[A-Za-z0-9._:-]{1,128}",
+                response.headers["x-request-id"],
+            )
+
+        explicit = httpx.get(
+            f"{stack.ops_url}/healthz",
+            headers={"X-Request-ID": "ops-request-123"},
+            timeout=5.0,
+            trust_env=False,
+        )
+        assert explicit.status_code == 200
+        assert explicit.headers["x-request-id"] == "ops-request-123"
+
+        metrics_body = httpx.get(
+            f"{stack.ops_url}/metrics", timeout=5.0, trust_env=False
+        ).text
+        assert "# HELP asr_http_requests_total" in metrics_body
+        assert "asr_http_requests_total{" not in metrics_body
+
+    records = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{")
+    ]
+    ops_record = next(
+        record
+        for record in records
+        if record.get("event") == "ops.request.completed"
+        and record.get("request_id") == "ops-request-123"
+    )
+    assert ops_record["component"] == "gateway"
+    assert ops_record["path"] == "/healthz"
+    assert ops_record["status_code"] == 200
+    assert ops_record["duration_ms"] >= 0
+
+
+def test_ops_readiness_detects_corrupted_or_changed_manifest(
+    tmp_path: Path, worker_url: str
+) -> None:
+    with live_stack(
+        tmp_path,
+        worker_url,
+        gateway_kwargs=_default_gateway_kwargs(),
+    ) as stack:
+        ready = httpx.get(f"{stack.ops_url}/readyz", timeout=5.0, trust_env=False)
+        assert ready.status_code == 200, ready.text
+        assert ready.json()["checks"]["manifest"] == "ok"
+
+        original = stack.files.manifest.read_text(encoding="utf-8")
+        stack.files.manifest.write_text("[[[ not valid toml", encoding="utf-8")
+        corrupted = httpx.get(
+            f"{stack.ops_url}/readyz", timeout=5.0, trust_env=False
+        )
+        assert corrupted.status_code == 503
+        assert corrupted.json()["checks"]["manifest"] == "unavailable"
+
+        changed = original.replace('"fake-echo"', '"fake-echo-changed"')
+        assert changed != original
+        stack.files.manifest.write_text(changed, encoding="utf-8")
+        changed_response = httpx.get(
+            f"{stack.ops_url}/readyz", timeout=5.0, trust_env=False
+        )
+        assert changed_response.status_code == 503
+        assert changed_response.json()["checks"]["manifest"] == "unavailable"
+
+        stack.files.manifest.write_text(original, encoding="utf-8")
+        restored = httpx.get(
+            f"{stack.ops_url}/readyz", timeout=5.0, trust_env=False
+        )
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["checks"]["manifest"] == "ok"
 
 
 def test_structured_logs_propagate_request_ids_and_redact_sensitive_content(
@@ -1306,7 +1501,11 @@ def test_structured_logs_propagate_request_ids_and_redact_sensitive_content(
         )
         assert admin_response.status_code == 200
 
-        submitted = submit_job(stack.gateway_url, audio)
+        submitted = submit_job(
+            stack.gateway_url,
+            audio,
+            request_id="async-origin-request-log",
+        )
         assert submitted.status_code == 202, submitted.text
         job_id = submitted.json()["id"]
         wait_for_job_status(stack.gateway_url, job_id, "succeeded")
@@ -1418,11 +1617,13 @@ def test_structured_logs_propagate_request_ids_and_redact_sensitive_content(
         record.get("event") == "job.succeeded"
         and record.get("job_id") == job_id
         and record.get("model_id") == "fake-echo"
+        and record.get("request_id") == "async-origin-request-log"
         for record in records
     )
     assert any(
         record.get("component") == "worker-fake"
         and record.get("request_id", "").startswith(f"{job_id}-chunk-")
+        and record.get("request_id", "").endswith("-async-origin-request-log")
         and record.get("model_id") == "fake-echo"
         for record in records
     )

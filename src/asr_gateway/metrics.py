@@ -6,6 +6,8 @@ import threading
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from asr_contracts.supervisor import WORKER_STATES
+
 DEFAULT_HTTP_BUCKETS = (
     0.005,
     0.01,
@@ -395,7 +397,7 @@ class Metrics:
                     "# TYPE asr_worker_state gauge",
                 ]
             )
-            all_states = ("stopped", "starting", "running", "unhealthy", "stopping")
+            all_states = WORKER_STATES
             for model in sorted(worker_states):
                 current = worker_states[model]
                 for state in all_states:

@@ -27,13 +27,8 @@ class RecentErrorStore:
         if max_entries < 1:
             raise ValueError("max_entries must be at least 1")
         self._entries: deque[dict[str, Any]] = deque(maxlen=max_entries)
-        self._max_entries = max_entries
         self._clock = clock
         self._lock = threading.Lock()
-
-    @property
-    def max_entries(self) -> int:
-        return self._max_entries
 
     def add(
         self,
@@ -60,11 +55,9 @@ class RecentErrorStore:
         with self._lock:
             self._entries.append(entry)
 
-    def snapshot(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+    def snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
             entries = list(reversed(self._entries))
-        if limit is not None:
-            entries = entries[:limit]
         return [dict(entry) for entry in entries]
 
     def __len__(self) -> int:

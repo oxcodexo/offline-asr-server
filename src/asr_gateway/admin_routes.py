@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -12,6 +13,7 @@ from asr_gateway.errors import ApiError
 from asr_gateway.job_store import JobStatus, JobStore
 from asr_gateway.request_context import (
     get_job_store,
+    get_metrics,
     get_recent_errors,
     get_registry,
     get_request_id,
@@ -176,6 +178,18 @@ async def _perform_worker_action(
     request.state.model_id = model.id
     router = get_worker_router(request)
     request_id = get_request_id(request)
+    metrics = get_metrics(request)
+    was_running = False
+    if action == "preload":
+        try:
+            workers = await router.list_workers(request_id=request_id)
+        except SupervisorUnavailable:
+            workers = []
+        was_running = any(
+            item.model_id == model.id and item.state == "running"
+            for item in workers
+        )
+    action_started = time.perf_counter()
     try:
         if action == "preload":
             status = await router.preload_worker(model, request_id=request_id)
@@ -214,6 +228,8 @@ async def _perform_worker_action(
             code="worker_unavailable",
             headers={"Retry-After": "5"},
         ) from None
+    if action == "preload" and not was_running and metrics is not None:
+        metrics.record_cold_start(model.id, time.perf_counter() - action_started)
     payload = status.model_dump(mode="json")
     logger.info(
         f"admin.{action}",
@@ -299,6 +315,17 @@ def register_admin_routes(app: Any) -> None:
                 model_filter = resolved.id if resolved is not None else stripped
             else:
                 model_filter = ""
+        if (
+            owner is not None
+            and api_key_label is not None
+            and owner != api_key_label
+        ):
+            raise ApiError(
+                422,
+                "owner and api_key_label must match when both are supplied.",
+                code="invalid_filter",
+                param="api_key_label",
+            )
         owner_filter = owner if owner is not None else api_key_label
         records, total = store.list_jobs(
             owner=owner_filter,

@@ -337,11 +337,7 @@ class WorkerManager:
         now = self._clock()
         async with self._lock:
             for record in self._records.values():
-                expired = [
-                    lease_id for lease_id, expires_at in record.leases.items() if expires_at <= now
-                ]
-                for lease_id in expired:
-                    record.leases.pop(lease_id, None)
+                self._prune_expired_leases(record, now)
             running = [record for record in self._records.values() if record.state == "running"]
         if run_health:
             for record in running:
@@ -734,14 +730,7 @@ class WorkerManager:
         announced = False
         while True:
             async with self._lock:
-                now = self._clock()
-                expired = [
-                    lease_id
-                    for lease_id, expires_at in record.leases.items()
-                    if expires_at <= now
-                ]
-                for lease_id in expired:
-                    record.leases.pop(lease_id, None)
+                self._prune_expired_leases(record, self._clock())
                 remaining = len(record.leases)
             if remaining == 0:
                 return
@@ -760,6 +749,15 @@ class WorkerManager:
                     },
                 )
             await self._sleep(0.01)
+
+    def _prune_expired_leases(self, record: _WorkerRecord, now: float) -> None:
+        expired = [
+            lease_id
+            for lease_id, expires_at in record.leases.items()
+            if expires_at <= now
+        ]
+        for lease_id in expired:
+            record.leases.pop(lease_id, None)
 
     # -- Docker cleanup helpers -------------------------------------------
 

@@ -476,10 +476,6 @@ def register_secrets_values(secrets: Secrets) -> None:
     register_secret(secrets.worker.internal_token.get_secret_value())
 
 
-def register_settings_secrets(settings: Settings) -> None:
-    register_secrets_values(settings.secrets)
-
-
 def _validate_api_key_allowlists(secrets: Secrets, manifest: Manifest) -> None:
     known = manifest.known_references
     for api_key in secrets.api.keys:

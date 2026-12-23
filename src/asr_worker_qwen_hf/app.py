@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
-import re
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +22,12 @@ from asr_contracts import (
     WorkerTranscribeRequest,
     WorkerTranscribeResponse,
 )
-from asr_contracts.http import http_error_code, parse_bearer_token
+from asr_contracts.http import (
+    http_error_code,
+    parse_bearer_token,
+    resolve_request_id,
+    validate_request_id,
+)
 from asr_logging import register_secret
 from asr_worker_qwen_hf.adapters import create_adapter
 from asr_worker_qwen_hf.audio import decode_chunk_wav
@@ -48,15 +51,8 @@ from asr_worker_qwen_hf.snapshot import validate_snapshot
 WORKER_NAME = "qwen-hf"
 WORKER_VERSION = "0.1.0"
 COMPONENT = "worker-qwen-hf"
-REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 logger = logging.getLogger("asr_worker_qwen_hf")
-
-
-def _request_id(value: object) -> str | None:
-    if isinstance(value, str) and REQUEST_ID_PATTERN.fullmatch(value):
-        return value
-    return None
 
 
 def _error_response(exc: WorkerError) -> JSONResponse:
@@ -188,7 +184,7 @@ def create_worker_app(
     ) -> JSONResponse:
         body = getattr(exc, "body", None)
         if isinstance(body, dict):
-            body_request_id = _request_id(body.get("request_id"))
+            body_request_id = validate_request_id(body.get("request_id"))
             if body_request_id is not None:
                 request.state.request_id = body_request_id
         error = InvalidRequestError("invalid transcription request shape")
@@ -221,9 +217,9 @@ def create_worker_app(
         request: Request, call_next: Any
     ) -> Any:
         started = time.perf_counter()
-        request.state.request_id = _request_id(
+        request.state.request_id = resolve_request_id(
             request.headers.get("x-request-id")
-        ) or uuid.uuid4().hex
+        )
         request_context: dict[str, Any] = {
             "component": COMPONENT,
             "worker_id": config.worker_id,
@@ -308,8 +304,8 @@ def create_worker_app(
     async def transcribe(
         body: WorkerTranscribeRequest, request: Request
     ) -> WorkerTranscribeResponse:
-        request.state.request_id = _request_id(body.request_id) or getattr(
-            request.state, "request_id", uuid.uuid4().hex
+        request.state.request_id = validate_request_id(body.request_id) or getattr(
+            request.state, "request_id", resolve_request_id(None)
         )
         if body.model.id != config.model_id:
             raise ModelMismatchError(

@@ -224,6 +224,7 @@ def register_job_routes(v1: APIRouter) -> None:
                 adapter_options=adapter_options,
                 created_at=manager.now(),
                 upload_path=str(upload_path),
+                request_id=request.state.request_id,
             )
             created = True
             manager.notify()
