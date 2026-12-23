@@ -43,6 +43,8 @@ DEFAULT_JOB_RETENTION_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_JOB_CLEANUP_INTERVAL_SECONDS = 60.0
 DEFAULT_URL_FETCH_TIMEOUT_SECONDS = 30.0
 DEFAULT_URL_MAX_REDIRECTS = 0
+DEFAULT_SYNC_MAX_WAIT_SECONDS = 300.0
+DEFAULT_MAX_QUEUED_JOBS_PER_MODEL = 100
 
 
 class ConfigError(Exception):
@@ -87,6 +89,9 @@ class LimitSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sync_max_duration_seconds: float = Field(default=120.0, gt=0)
+    sync_max_wait_seconds: float = Field(
+        default=DEFAULT_SYNC_MAX_WAIT_SECONDS, gt=0
+    )
     max_upload_bytes: int = Field(default=200 * 1024 * 1024, gt=0)
     max_duration_seconds: float = Field(default=DEFAULT_MAX_DURATION_SECONDS, gt=0)
     max_base64_bytes: int = Field(default=DEFAULT_MAX_BASE64_BYTES, gt=0)
@@ -98,6 +103,9 @@ class JobsSettings(BaseModel):
     retention_seconds: float = Field(default=DEFAULT_JOB_RETENTION_SECONDS, gt=0)
     cleanup_interval_seconds: float = Field(
         default=DEFAULT_JOB_CLEANUP_INTERVAL_SECONDS, gt=0
+    )
+    max_queued_jobs_per_model: int = Field(
+        default=DEFAULT_MAX_QUEUED_JOBS_PER_MODEL, ge=1
     )
 
 

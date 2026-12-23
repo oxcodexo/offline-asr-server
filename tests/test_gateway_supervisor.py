@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -24,6 +26,7 @@ from tests.supervisor_support import (
     StaticAddressResolver,
     fake_model_spec,
     serve_app,
+    wait_until,
     write_supervisor_files,
 )
 from tests.support import (
@@ -45,8 +48,14 @@ def write_supervised_gateway_files(
     supervisor_url: str,
     *,
     worker_url: str,
+    gateway_kwargs: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
-    files = write_gateway_files(root, worker_url=worker_url, port=8080)
+    files = write_gateway_files(
+        root,
+        worker_url=worker_url,
+        port=8080,
+        **(gateway_kwargs or {}),
+    )
     with files.config.open("a", encoding="utf-8") as handle:
         handle.write(
             "\n[supervisor]\n"
@@ -62,11 +71,13 @@ def make_gateway_apps(
     supervisor_url: str,
     *,
     worker_url: str,
+    gateway_kwargs: dict[str, Any] | None = None,
 ) -> tuple[FastAPI, FastAPI]:
     config, secrets = write_supervised_gateway_files(
         tmp_path / "gateway",
         supervisor_url,
         worker_url=worker_url,
+        gateway_kwargs=gateway_kwargs,
     )
     settings = load_settings(config, secrets)
     app = create_app_from_settings(settings, vad_detector=WholeAudioSpeechDetector())
@@ -109,6 +120,7 @@ def served_stack(
     supervisor_app: FastAPI,
     *,
     worker_url: str,
+    gateway_kwargs: dict[str, Any] | None = None,
 ) -> Iterator[tuple[str, str]]:
     with ExitStack() as stack:
         supervisor_url = stack.enter_context(serve_app(supervisor_app))
@@ -116,6 +128,7 @@ def served_stack(
             tmp_path,
             supervisor_url,
             worker_url=worker_url,
+            gateway_kwargs=gateway_kwargs,
         )
         gateway_url = stack.enter_context(serve_app(app))
         ops_url = stack.enter_context(serve_app(ops))
@@ -150,6 +163,33 @@ def post_transcription(
     )
 
 
+def post_job(
+    base_url: str,
+    audio: Path,
+    *,
+    timeout: float = 10.0,
+) -> httpx.Response:
+    return httpx.post(
+        f"{base_url}/v1/jobs",
+        headers=AUTH_HEADERS,
+        files={"file": (audio.name, audio.read_bytes(), "audio/wav")},
+        data={"model": "fake-echo"},
+        timeout=timeout,
+        trust_env=False,
+    )
+
+
+def get_job(base_url: str, job_id: str) -> dict[str, Any]:
+    response = httpx.get(
+        f"{base_url}/v1/jobs/{job_id}",
+        headers=AUTH_HEADERS,
+        timeout=5.0,
+        trust_env=False,
+    )
+    assert response.status_code == 200, response.text
+    return dict(response.json())
+
+
 def test_gateway_queues_concurrent_requests_through_supervisor_cold_start(
     tmp_path: Path, worker_url: str
 ) -> None:
@@ -163,7 +203,12 @@ def test_gateway_queues_concurrent_requests_through_supervisor_cold_start(
         request_timeout_seconds=0.5,
     )
     try:
-        with served_stack(tmp_path, supervisor_app, worker_url=worker_url) as (
+        with served_stack(
+            tmp_path,
+            supervisor_app,
+            worker_url=worker_url,
+            gateway_kwargs={"worker_concurrency": 4},
+        ) as (
             gateway_url,
             _ops_url,
         ):
@@ -190,6 +235,120 @@ def test_gateway_queues_concurrent_requests_through_supervisor_cold_start(
                 assert response.headers["x-request-id"] == request_id
     finally:
         control_fake_worker(worker_url, health_failing=False, health_fail_count=0)
+
+
+def test_gateway_sync_wait_timeout_covers_cold_start_without_cancelling_startup(
+    tmp_path: Path, worker_url: str
+) -> None:
+    audio = generate_audio(tmp_path / "clip.wav", seconds=0.25)
+    control_fake_worker(worker_url, health_fail_count=30)
+    supervisor_app, docker = make_supervisor(
+        tmp_path,
+        worker_url,
+        startup_timeout_seconds=5.0,
+        health_poll_interval_seconds=0.02,
+        request_timeout_seconds=0.5,
+    )
+    try:
+        with served_stack(
+            tmp_path,
+            supervisor_app,
+            worker_url=worker_url,
+            gateway_kwargs={
+                "worker_concurrency": 2,
+                "sync_max_wait_seconds": 0.15,
+            },
+        ) as (gateway_url, _ops_url):
+            started = time.monotonic()
+            timed_out = post_transcription(
+                gateway_url, audio, request_id="cold-start-timeout"
+            )
+            elapsed = time.monotonic() - started
+            assert timed_out.status_code == 503
+            assert elapsed < 2.0
+            assert timed_out.headers["retry-after"] == "5"
+            error = timed_out.json()["error"]
+            assert error["type"] == "server_error"
+            assert error["code"] == "sync_wait_timeout"
+            assert "fake-echo" in error["message"]
+            assert fake_worker_state(worker_url)["request_count"] == 0
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if supervisor_app.state.manager.status("fake-echo").state == "running":
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError("shared cold startup did not finish")
+
+            assert len(docker.specs_for_model("fake-echo")) == 1
+            recovered = post_transcription(
+                gateway_url, audio, request_id="cold-start-recovered"
+            )
+            assert recovered.status_code == 200, recovered.text
+            assert fake_worker_state(worker_url)["request_count"] == 1
+            assert len(docker.specs_for_model("fake-echo")) == 1
+    finally:
+        control_fake_worker(worker_url, health_failing=False, health_fail_count=0)
+
+
+def test_async_job_queue_is_bounded_during_cold_start_and_recovers(
+    tmp_path: Path, worker_url: str
+) -> None:
+    audio = generate_audio(tmp_path / "clip.wav", seconds=0.25)
+    control_fake_worker(worker_url, health_failing=True)
+    supervisor_app, docker = make_supervisor(
+        tmp_path,
+        worker_url,
+        startup_timeout_seconds=5.0,
+        health_poll_interval_seconds=0.02,
+        request_timeout_seconds=0.5,
+    )
+    try:
+        with served_stack(
+            tmp_path,
+            supervisor_app,
+            worker_url=worker_url,
+            gateway_kwargs={
+                "worker_concurrency": 1,
+                "max_queued_jobs_per_model": 1,
+            },
+        ) as (gateway_url, _ops_url):
+            first = post_job(gateway_url, audio)
+            assert first.status_code == 202, first.text
+            first_id = first.json()["id"]
+            wait_until(
+                lambda: get_job(gateway_url, first_id)["status"] == "running",
+                message="first job did not become active during cold start",
+            )
+
+            second = post_job(gateway_url, audio)
+            assert second.status_code == 202, second.text
+            second_id = second.json()["id"]
+            assert second.json()["status"] == "queued"
+
+            rejected = post_job(gateway_url, audio)
+            assert rejected.status_code == 503
+            assert rejected.headers["retry-after"] == "5"
+            assert rejected.json()["error"]["code"] == "queue_full"
+
+            control_fake_worker(
+                worker_url, health_failing=False, health_fail_count=0
+            )
+            wait_until(
+                lambda: (
+                    get_job(gateway_url, first_id)["status"] == "succeeded"
+                    and get_job(gateway_url, second_id)["status"] == "succeeded"
+                ),
+                timeout=10.0,
+                message="queued cold-start jobs did not recover",
+            )
+            assert len(docker.specs_for_model("fake-echo")) == 1
+            assert fake_worker_state(worker_url)["request_count"] == 2
+    finally:
+        control_fake_worker(
+            worker_url, health_failing=False, health_fail_count=0
+        )
 
 
 def test_gateway_startup_failure_returns_503_and_degraded_readiness(

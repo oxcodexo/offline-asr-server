@@ -28,6 +28,7 @@ def test_limit_defaults_match_the_spec() -> None:
     limits = LimitSettings()
 
     assert limits.sync_max_duration_seconds == 120.0
+    assert limits.sync_max_wait_seconds == 300.0
     assert limits.max_upload_bytes == 200 * 1024 * 1024
     assert limits.max_duration_seconds == 2 * 60 * 60
     assert limits.max_base64_bytes == 10 * 1024 * 1024
@@ -48,6 +49,7 @@ def test_job_and_url_fetch_defaults_and_allowlist_parsing(tmp_path: Path) -> Non
 
     assert settings.gateway.jobs.retention_seconds == 7 * 24 * 60 * 60
     assert settings.gateway.jobs.cleanup_interval_seconds == 60.0
+    assert settings.gateway.jobs.max_queued_jobs_per_model == 100
     assert settings.gateway.url_fetch.timeout_seconds == 30.0
     assert settings.gateway.url_fetch.max_redirects == 0
     entries = settings.gateway.url_fetch.allowlist
@@ -91,6 +93,8 @@ def test_invalid_url_allowlist_entries_fail_at_startup(
     [
         ({"retention_seconds": 0.0}, "retention_seconds"),
         ({"cleanup_interval_seconds": 0.0}, "cleanup_interval_seconds"),
+        ({"max_queued_jobs_per_model": 0}, "max_queued_jobs_per_model"),
+        ({"sync_max_wait_seconds": 0.0}, "sync_max_wait_seconds"),
         ({"url_timeout_seconds": 0.0}, "timeout_seconds"),
         ({"url_max_redirects": -1}, "max_redirects"),
         ({"max_duration_seconds": 0.0}, "max_duration_seconds"),

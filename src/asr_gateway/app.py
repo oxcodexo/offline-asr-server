@@ -37,11 +37,13 @@ from asr_gateway.request_context import (
     get_job_manager,
     get_registry,
     get_request_id,
+    get_schedulers,
     get_settings,
     get_vad_detector,
     get_worker_client,
     get_worker_router,
 )
+from asr_gateway.scheduler import SchedulerRegistry, SyncWaitTimeout
 from asr_gateway.supervisor_client import (
     SupervisorClient,
     SupervisorUnavailable,
@@ -55,6 +57,7 @@ from asr_gateway.validation import (
     validate_language_hint,
     validate_requested_capabilities,
 )
+from asr_gateway.worker_call import WorkerCall
 from asr_gateway.worker_client import WorkerClient, WorkerError
 from asr_gateway.worker_router import StaticWorkerRouter, SupervisorWorkerRouter
 
@@ -90,6 +93,7 @@ def create_app_from_settings(
             yield
         finally:
             await lifespan_app.state.job_manager.stop()
+            await lifespan_app.state.schedulers.close()
             lifespan_app.state.job_store.close()
 
     app = FastAPI(title="ASR Gateway", version="0.1.0", lifespan=lifespan)
@@ -121,6 +125,10 @@ def create_app_from_settings(
     app.state.rate_limiter = RateLimiter()
     app.state.clock = clock if clock is not None else time.time
     app.state.created_at = int(float(app.state.clock()))
+    app.state.schedulers = SchedulerRegistry(
+        settings.manifest.models,
+        max_queued_jobs_per_model=settings.gateway.jobs.max_queued_jobs_per_model,
+    )
     app.state.job_store = JobStore(settings.state_directory / "jobs.sqlite3")
     app.state.job_manager = JobManager(
         settings=settings,
@@ -130,6 +138,7 @@ def create_app_from_settings(
         worker_router=app.state.worker_router,
         worker_client=app.state.worker_client,
         clock=lambda: float(app.state.clock()),
+        schedulers=app.state.schedulers,
     )
 
     install_request_context_middleware(app)
@@ -264,9 +273,43 @@ def create_app_from_settings(
                 )
                 router = get_worker_router(request)
                 request_id = get_request_id(request)
+
+                def record_worker_route(route: object) -> None:
+                    request.state.worker_id = getattr(route, "worker_id", None)
+
+                operation = WorkerCall(
+                    router=router,
+                    client=get_worker_client(request),
+                    model=resolved_model,
+                    request=worker_request,
+                    request_id=request_id,
+                    on_route=record_worker_route,
+                )
                 try:
-                    route = await router.acquire(resolved_model, request_id)
-                    request.state.worker_id = route.worker_id
+                    result = await get_schedulers(request).for_model(
+                        resolved_model.id
+                    ).run_sync(
+                        operation,
+                        timeout=settings.gateway.limits.sync_max_wait_seconds,
+                    )
+                except SyncWaitTimeout:
+                    logger.warning(
+                        "worker.sync_wait_timeout",
+                        extra={
+                            "event": "worker.sync_wait_timeout",
+                            "request_id": request_id,
+                            "model_id": resolved_model.id,
+                        },
+                    )
+                    raise ApiError(
+                        503,
+                        f"The synchronous request for model {resolved_model.id!r} "
+                        "waited too long for the worker. Retry later or use the "
+                        "asynchronous jobs API.",
+                        error_type="server_error",
+                        code="sync_wait_timeout",
+                        headers={"Retry-After": "5"},
+                    ) from None
                 except WorkerStartupFailed as exc:
                     logger.warning(
                         "worker.acquire_failed",
@@ -304,10 +347,6 @@ def create_app_from_settings(
                         code="worker_unavailable",
                         headers={"Retry-After": "5"},
                     ) from None
-                try:
-                    result = await get_worker_client(request).transcribe(
-                        resolved_model, worker_request, base_url=route.address
-                    )
                 except WorkerError as exc:
                     logger.warning(
                         "worker.transcription_failed",
@@ -325,8 +364,6 @@ def create_app_from_settings(
                         code="worker_unavailable",
                         headers={"Retry-After": "5"},
                     ) from None
-                finally:
-                    await router.release(resolved_model, route, request_id)
 
                 language_value = (
                     result.language

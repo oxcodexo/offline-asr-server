@@ -60,6 +60,19 @@ class FakeWorkerControl(BaseModel):
     empty_text_indices: list[int] | None = None
     health_failing: bool | None = None
     health_fail_count: int | None = Field(default=None, ge=0)
+    block_all: bool | None = None
+
+
+class FakeWorkerRelease(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    count: int | None = Field(default=None, ge=0)
+
+
+@dataclass(eq=False)
+class PendingBlock:
+    request_id: str
+    event: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass
@@ -72,13 +85,20 @@ class FakeWorkerState:
     empty_text_indices: list[int] = field(default_factory=list)
     health_failing: bool = False
     health_fail_count: int = 0
+    block_all: bool = False
     request_count: int = 0
     started_count: int = 0
     in_flight: int = 0
+    max_in_flight: int = 0
     last_request: dict[str, Any] | None = None
+    request_order: list[dict[str, Any]] = field(default_factory=list)
+    pending_blocks: list[PendingBlock] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def reset(self) -> None:
+        for pending in self.pending_blocks:
+            pending.event.set()
+        self.pending_blocks.clear()
         self.delay_seconds = DEFAULT_DELAY_SECONDS
         self.fail_next = 0
         self.failure_status = DEFAULT_FAILURE_STATUS
@@ -87,10 +107,13 @@ class FakeWorkerState:
         self.empty_text_indices = []
         self.health_failing = False
         self.health_fail_count = 0
+        self.block_all = False
         self.request_count = 0
         self.started_count = 0
         self.in_flight = 0
+        self.max_in_flight = 0
         self.last_request = None
+        self.request_order = []
 
     def apply(self, control: FakeWorkerControl) -> None:
         if control.delay_seconds is not None:
@@ -109,6 +132,19 @@ class FakeWorkerState:
             self.health_failing = control.health_failing
         if control.health_fail_count is not None:
             self.health_fail_count = control.health_fail_count
+        if control.block_all is not None:
+            self.block_all = control.block_all
+
+    def release(self, count: int | None) -> int:
+        if count is None:
+            released = list(self.pending_blocks)
+            self.pending_blocks.clear()
+        else:
+            released = self.pending_blocks[:count]
+            del self.pending_blocks[:count]
+        for pending in released:
+            pending.event.set()
+        return len(released)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -120,9 +156,13 @@ class FakeWorkerState:
             "empty_text_indices": list(self.empty_text_indices),
             "health_failing": self.health_failing,
             "health_fail_count": self.health_fail_count,
+            "block_all": self.block_all,
             "request_count": self.request_count,
             "started_count": self.started_count,
             "in_flight": self.in_flight,
+            "max_in_flight": self.max_in_flight,
+            "blocked_count": len(self.pending_blocks),
+            "request_order": [dict(entry) for entry in self.request_order],
         }
 
 
@@ -254,11 +294,25 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
     )
     async def transcribe(body: WorkerTranscribeRequest) -> WorkerTranscribeResponse:
         _validate_request(body)
+        blocked: PendingBlock | None = None
         async with state.lock:
             state.started_count += 1
             state.in_flight += 1
+            state.max_in_flight = max(state.max_in_flight, state.in_flight)
+            state.request_order.append(
+                {
+                    "sequence": len(state.request_order),
+                    "request_id": body.request_id,
+                    "chunk_ids": [chunk.id for chunk in body.chunks],
+                }
+            )
+            if state.block_all:
+                blocked = PendingBlock(request_id=body.request_id)
+                state.pending_blocks.append(blocked)
             delay_seconds = state.delay_seconds
         try:
+            if blocked is not None:
+                await blocked.event.wait()
             if delay_seconds:
                 await asyncio.sleep(delay_seconds)
             async with state.lock:
@@ -273,6 +327,8 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
                 empty_text_indices = set(state.empty_text_indices)
         finally:
             async with state.lock:
+                if blocked is not None and blocked in state.pending_blocks:
+                    state.pending_blocks.remove(blocked)
                 state.in_flight -= 1
 
         language = body.options.language or "en"
@@ -306,6 +362,14 @@ def create_fake_worker_app(internal_token: str) -> FastAPI:
         async with state.lock:
             state.reset()
             return state.snapshot()
+
+    @app.post("/_control/release", dependencies=[Depends(require_token)])
+    async def release_blocks(body: FakeWorkerRelease) -> dict[str, Any]:
+        async with state.lock:
+            released = state.release(body.count)
+            snapshot = state.snapshot()
+        snapshot["released"] = released
+        return snapshot
 
     @app.get("/_control", dependencies=[Depends(require_token)])
     async def read_control() -> dict[str, Any]:

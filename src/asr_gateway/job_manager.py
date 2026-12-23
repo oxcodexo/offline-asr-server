@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import shutil
 import threading
@@ -36,8 +37,14 @@ from asr_gateway.job_store import (
     JobStore,
 )
 from asr_gateway.manifest import ModelEntry, ModelRegistry
+from asr_gateway.scheduler import (
+    ModelScheduler,
+    SchedulerCancelled,
+    SchedulerRegistry,
+)
 from asr_gateway.supervisor_client import SupervisorUnavailable, WorkerStartupFailed
 from asr_gateway.vad import VoiceActivityDetector
+from asr_gateway.worker_call import WorkerCall
 from asr_gateway.worker_client import WorkerClient, WorkerError
 from asr_gateway.worker_router import WorkerRouter
 
@@ -98,7 +105,7 @@ def job_work_directory(state_directory: Path, job_id: str) -> Path:
 
 
 class JobManager:
-    """Processes queued jobs sequentially and enforces retention cleanup."""
+    """Processes durable async jobs within per-model scheduler limits."""
 
     def __init__(
         self,
@@ -110,6 +117,7 @@ class JobManager:
         worker_router: WorkerRouter,
         worker_client: WorkerClient,
         clock: Callable[[], float],
+        schedulers: SchedulerRegistry,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -118,6 +126,7 @@ class JobManager:
         self._worker_router = worker_router
         self._worker_client = worker_client
         self._clock = clock
+        self._schedulers = schedulers
         self._jobs_root = settings.state_directory / "jobs"
         self._requests_root = settings.state_directory / "requests"
         self._wake = asyncio.Event()
@@ -125,7 +134,6 @@ class JobManager:
         self._cleanup_task: asyncio.Task[None] | None = None
         self._active_job_tasks: dict[str, asyncio.Task[None]] = {}
         self._job_controls: dict[str, _JobControl] = {}
-        self._aborting_job_ids: set[str] = set()
         self._stopping = False
         self._pending_job_ids: set[str] = set()
         self._active_request_dirs: set[Path] = set()
@@ -153,10 +161,10 @@ class JobManager:
 
         task = self._active_job_tasks.get(job_id)
         control = self._job_controls.get(job_id)
+        self._cancel_scheduled_job(job_id)
         if control is not None:
             control.cancel()
         if task is not None and not task.done():
-            self._aborting_job_ids.add(job_id)
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
@@ -164,6 +172,31 @@ class JobManager:
             await control.wait_idle()
             if self._job_controls.get(job_id) is control:
                 self._job_controls.pop(job_id, None)
+        self.release_scheduled_job(job_id)
+
+    def notify_job_cancelled(self, job_id: str) -> None:
+        """Wake queued/preparing work so a cancelled job stops before dispatch."""
+
+        self._cancel_scheduled_job(job_id)
+        self._wake.set()
+
+    def release_scheduled_job(self, job_id: str) -> None:
+        scheduler = self._scheduler_for_job(job_id)
+        if scheduler is not None:
+            scheduler.release_job(job_id)
+
+    def _cancel_scheduled_job(self, job_id: str) -> None:
+        scheduler = self._scheduler_for_job(job_id)
+        if scheduler is not None:
+            scheduler.cancel_job(job_id)
+
+    def _scheduler_for_job(self, job_id: str) -> ModelScheduler | None:
+        if not self._store.exists():
+            return None
+        record = self._store.get_job(job_id)
+        if record is None:
+            return None
+        return self._schedulers.get(record.model)
 
     async def _run_blocking(
         self,
@@ -199,6 +232,7 @@ class JobManager:
         if self._store.exists():
             self._store.ensure_connection()
             self._store.recover_interrupted_jobs(now)
+            self._adopt_persisted_jobs()
             await self.cleanup_once()
         else:
             self._cleanup_orphans()
@@ -206,6 +240,12 @@ class JobManager:
         self._cleanup_task = asyncio.create_task(
             self._run_cleanup(), name="asr-gateway-job-cleanup"
         )
+
+    def _adopt_persisted_jobs(self) -> None:
+        for job_id in self._active_job_ids():
+            scheduler = self._scheduler_for_job(job_id)
+            if scheduler is not None:
+                scheduler.adopt_async_job(job_id)
 
     async def stop(self) -> None:
         self._stopping = True
@@ -231,7 +271,6 @@ class JobManager:
             await control.wait_idle()
         self._job_controls.clear()
         self._active_job_tasks.clear()
-        self._aborting_job_ids.clear()
         self._loop_task = None
         self._cleanup_task = None
 
@@ -266,36 +305,41 @@ class JobManager:
     async def _run_loop(self) -> None:
         while not self._stopping:
             try:
-                job_id = self._next_queued_job_id()
-                if job_id is None:
-                    self._wake.clear()
-                    if self._next_queued_job_id() is None:
-                        await self._wake.wait()
-                    continue
-                claimed = self._store.claim_job(job_id, self._now())
-                if claimed is None:
-                    continue
-                control = _JobControl()
-                self._job_controls[claimed.id] = control
-                task = asyncio.create_task(
-                    self._process_job(claimed, control),
-                    name=f"asr-gateway-job-{claimed.id}",
-                )
-                self._active_job_tasks[claimed.id] = task
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    if claimed.id not in self._aborting_job_ids:
-                        raise
-                finally:
-                    self._aborting_job_ids.discard(claimed.id)
-                    if self._active_job_tasks.get(claimed.id) is task:
-                        self._active_job_tasks.pop(claimed.id, None)
-                    if (
-                        control.idle
-                        and self._job_controls.get(claimed.id) is control
+                launched = False
+                queued = self._queued_job_ids()
+                for job_id in queued:
+                    if self._stopping:
+                        break
+                    record = self._store.get_job(job_id)
+                    if record is None:
+                        continue
+                    model_scheduler = self._schedulers.get(record.model)
+                    if model_scheduler is not None and not model_scheduler.try_acquire_active_job(
+                        job_id
                     ):
-                        self._job_controls.pop(claimed.id, None)
+                        continue
+                    claimed = self._store.claim_job(job_id, self._now())
+                    if claimed is None:
+                        if model_scheduler is not None:
+                            model_scheduler.release_active_job(job_id)
+                        continue
+                    control = _JobControl()
+                    self._job_controls[claimed.id] = control
+                    task = asyncio.create_task(
+                        self._run_job_task(claimed, control),
+                        name=f"asr-gateway-job-{claimed.id}",
+                    )
+                    self._active_job_tasks[claimed.id] = task
+                    task.add_done_callback(
+                        functools.partial(
+                            self._job_task_done, claimed.id, control=control
+                        )
+                    )
+                    launched = True
+                if not launched:
+                    self._wake.clear()
+                    if not self._has_claimable_queued_job():
+                        await self._wake.wait()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -305,11 +349,42 @@ class JobManager:
                 )
                 await asyncio.sleep(0.1)
 
-    def _next_queued_job_id(self) -> str | None:
+    def _has_claimable_queued_job(self) -> bool:
+        for job_id in self._queued_job_ids():
+            record = self._store.get_job(job_id)
+            if record is None:
+                return True
+            scheduler = self._schedulers.get(record.model)
+            if scheduler is None or scheduler.has_active_capacity(job_id):
+                return True
+        return False
+
+    def _queued_job_ids(self) -> list[str]:
         if not self._store.exists():
-            return None
-        queued = self._store.queued_job_ids()
-        return queued[0] if queued else None
+            return []
+        return self._store.queued_job_ids()
+
+    async def _run_job_task(self, job: JobRecord, control: _JobControl) -> None:
+        try:
+            await self._process_job(job, control)
+        finally:
+            scheduler = self._schedulers.get(job.model)
+            if scheduler is not None:
+                scheduler.release_job(job.id)
+
+    def _job_task_done(
+        self,
+        job_id: str,
+        task: asyncio.Task[None],
+        control: _JobControl,
+    ) -> None:
+        with contextlib.suppress(asyncio.CancelledError):
+            task.exception()
+        if self._active_job_tasks.get(job_id) is task:
+            self._active_job_tasks.pop(job_id, None)
+        if control.idle and self._job_controls.get(job_id) is control:
+            self._job_controls.pop(job_id, None)
+        self._wake.set()
 
     def _active_job_ids(self) -> set[str]:
         if not self._store.exists():
@@ -345,6 +420,7 @@ class JobManager:
 
     async def _process_job(self, job: JobRecord, control: _JobControl) -> None:
         job_id = job.id
+        model_scheduler: ModelScheduler | None = None
         try:
             model = self._registry.resolve(job.model)
             if model is None:
@@ -362,9 +438,20 @@ class JobManager:
                 )
                 return
             parent_model = model
+            model_scheduler = self._schedulers.get(model.id)
+            if model_scheduler is None:
+                await self._fail_job(
+                    job_id,
+                    "model_not_found",
+                    f"The model {job.model!r} does not have a scheduler.",
+                )
+                return
             current = self._store.get_job(job_id)
             if current is None:
                 return
+            if current.status in TERMINAL_STATUSES:
+                return
+            model_scheduler.reserve_async_job(job_id, enforce_limit=False)
             if current.cancel_requested:
                 await self._cancel_job(job_id)
                 return
@@ -419,18 +506,21 @@ class JobManager:
                     return
                 chunks = planned_chunks
 
-            for chunk in chunks:
-                if chunk.completed:
-                    continue
+            pending_chunks = [chunk for chunk in chunks if not chunk.completed]
+            if pending_chunks:
+                await model_scheduler.acquire_active_job(job_id)
                 current = self._store.get_job(job_id)
                 if current is None:
                     return
                 if current.cancel_requested:
                     await self._cancel_job(job_id)
                     return
-                outcome = await self._process_chunk(current, parent_model, chunk)
-                if outcome != "ok":
-                    return
+                for chunk in pending_chunks:
+                    outcome = await self._process_chunk(
+                        current, parent_model, chunk
+                    )
+                    if outcome != "ok":
+                        return
 
             final_job = self._store.get_job(job_id)
             if final_job is None:
@@ -447,6 +537,11 @@ class JobManager:
             )
         except asyncio.CancelledError:
             raise
+        except SchedulerCancelled:
+            current = self._store.get_job(job_id)
+            if current is not None and current.status not in TERMINAL_STATUSES:
+                await self._cancel_job(job_id)
+            return
         except ApiError as exc:
             await self._fail_job(
                 job_id, exc.code or "invalid_audio", exc.message
@@ -630,8 +725,10 @@ class JobManager:
                 ),
             )
             try:
-                result = await self._call_worker(model, request, request_id)
+                result = await self._call_worker(job.id, model, request, request_id)
             except asyncio.CancelledError:
+                raise
+            except SchedulerCancelled:
                 raise
             except (WorkerStartupFailed, SupervisorUnavailable, WorkerError) as exc:
                 failure = _classify_failure(exc)
@@ -690,17 +787,21 @@ class JobManager:
 
     async def _call_worker(
         self,
+        job_id: str,
         model: ModelEntry,
         request: WorkerTranscribeRequest,
         request_id: str,
     ) -> WorkerTranscribeResponse:
-        route = await self._worker_router.acquire(model, request_id)
-        try:
-            return await self._worker_client.transcribe(
-                model, request, base_url=route.address
-            )
-        finally:
-            await self._worker_router.release(model, route, request_id)
+        operation = WorkerCall(
+            router=self._worker_router,
+            client=self._worker_client,
+            model=model,
+            request=request,
+            request_id=request_id,
+        )
+        return await self._schedulers.for_model(model.id).run_async_chunk(
+            job_id, operation
+        )
 
     async def _complete_success(
         self,

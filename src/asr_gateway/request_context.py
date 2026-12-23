@@ -11,6 +11,7 @@ from asr_gateway.job_manager import JobManager
 from asr_gateway.job_store import JobStore
 from asr_gateway.manifest import ModelRegistry
 from asr_gateway.rate_limit import RateLimiter
+from asr_gateway.scheduler import SchedulerRegistry
 from asr_gateway.vad import VoiceActivityDetector
 from asr_gateway.worker_client import WorkerClient
 from asr_gateway.worker_router import WorkerRouter
@@ -50,6 +51,10 @@ def get_job_store(request: Request) -> JobStore:
 
 def get_job_manager(request: Request) -> JobManager:
     return cast(JobManager, request.app.state.job_manager)
+
+
+def get_schedulers(request: Request) -> SchedulerRegistry:
+    return cast(SchedulerRegistry, request.app.state.schedulers)
 
 
 def request_log_extra(request: Request, event: str) -> dict[str, object]:

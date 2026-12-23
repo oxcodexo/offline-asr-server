@@ -29,8 +29,10 @@ from asr_gateway.request_context import (
     get_job_manager,
     get_job_store,
     get_registry,
+    get_schedulers,
     get_settings,
 )
+from asr_gateway.scheduler import ModelScheduler
 from asr_gateway.url_fetch import fetch_allowed_url
 from asr_gateway.validation import (
     ensure_model_allowed,
@@ -115,10 +117,13 @@ def register_job_routes(v1: APIRouter) -> None:
         registry = get_registry(request)
         store = get_job_store(request)
         manager = get_job_manager(request)
+        schedulers = get_schedulers(request)
         upload_file: UploadFile | None = None
         job_id = uuid.uuid4().hex
         work_directory = job_work_directory(settings.state_directory, job_id)
         reserved = False
+        queue_reserved = False
+        queue_scheduler: ModelScheduler | None = None
         created = False
         try:
             submission = await _parse_submission(request)
@@ -148,6 +153,17 @@ def register_job_routes(v1: APIRouter) -> None:
                     code="model_misconfigured",
                 )
 
+            queue_scheduler = schedulers.get(resolved_model.id)
+            if queue_scheduler is None or not queue_scheduler.reserve_async_job(job_id):
+                raise ApiError(
+                    503,
+                    f"The async job queue for model {resolved_model.id!r} is full. "
+                    "Retry later.",
+                    error_type="server_error",
+                    code="queue_full",
+                    headers={"Retry-After": "5"},
+                )
+            queue_reserved = True
             limits = settings.gateway.limits
             manager.protect_pending_job(job_id)
             reserved = True
@@ -225,8 +241,12 @@ def register_job_routes(v1: APIRouter) -> None:
                 await upload_file.close()
             if not created:
                 shutil.rmtree(work_directory, ignore_errors=True)
+            if created:
+                queue_reserved = False
             if reserved:
                 manager.unprotect_pending_job(job_id)
+            if queue_reserved and queue_scheduler is not None:
+                queue_scheduler.release_queued_job(job_id)
 
     @v1.get("/jobs")
     async def list_jobs(
@@ -302,7 +322,11 @@ def register_job_routes(v1: APIRouter) -> None:
         if outcome is None:
             raise _job_not_found()
         if outcome.action == "queued_cancelled":
+            manager.notify_job_cancelled(job_id)
+            manager.release_scheduled_job(job_id)
             manager.discard_job_directory(job_id)
+        elif outcome.action == "cancel_requested":
+            manager.notify_job_cancelled(job_id)
         return serialize_job(outcome.job)
 
     @v1.delete("/jobs/{job_id}", status_code=204)

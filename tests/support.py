@@ -86,11 +86,13 @@ def write_gateway_files(
     *,
     worker_url: str,
     sync_max_duration_seconds: float = 120.0,
+    sync_max_wait_seconds: float = 300.0,
     max_upload_bytes: int = 200 * 1024 * 1024,
     max_duration_seconds: float = 7200.0,
     max_base64_bytes: int = 10 * 1024 * 1024,
     retention_seconds: float = 7 * 24 * 60 * 60,
     cleanup_interval_seconds: float = 60.0,
+    max_queued_jobs_per_model: int = 100,
     url_allowlist: list[str | dict[str, Any]] | None = None,
     url_timeout_seconds: float = 30.0,
     url_max_redirects: int = 0,
@@ -102,6 +104,7 @@ def write_gateway_files(
     port: int = 8080,
     ops_port: int | None = None,
     chunk_max_seconds: float = 30.0,
+    worker_concurrency: int = 1,
 ) -> GatewayFiles:
     model_path = root / "models" / model_id
     model_path.mkdir(parents=True, exist_ok=True)
@@ -122,6 +125,7 @@ def write_gateway_files(
         "gpu_memory_utilization = 0.9\n"
         "tensor_parallel_size = 1\n"
         f"chunk_max_seconds = {chunk_max_seconds!r}\n"
+        f"worker_concurrency = {worker_concurrency}\n"
         f"languages = {_toml_value(model_languages)}\n"
         f"capabilities = {_toml_value(model_capabilities)}\n",
         encoding="utf-8",
@@ -146,12 +150,14 @@ def write_gateway_files(
         f"directory = {json.dumps(str(state))}\n"
         "\n[limits]\n"
         f"sync_max_duration_seconds = {sync_max_duration_seconds!r}\n"
+        f"sync_max_wait_seconds = {sync_max_wait_seconds!r}\n"
         f"max_upload_bytes = {max_upload_bytes}\n"
         f"max_duration_seconds = {max_duration_seconds!r}\n"
         f"max_base64_bytes = {max_base64_bytes}\n"
         "\n[jobs]\n"
         f"retention_seconds = {retention_seconds!r}\n"
         f"cleanup_interval_seconds = {cleanup_interval_seconds!r}\n"
+        f"max_queued_jobs_per_model = {max_queued_jobs_per_model}\n"
         "\n[url_fetch]\n"
         f"allowlist = {_toml_value(allowlist)}\n"
         f"timeout_seconds = {url_timeout_seconds!r}\n"
@@ -324,6 +330,22 @@ def reset_fake_worker(url: str) -> None:
 
 def control_fake_worker(url: str, **settings: object) -> None:
     _fake_worker_request("POST", f"{url}/_control", json=settings)
+
+
+def block_fake_worker(url: str, *, enabled: bool = True) -> None:
+    control_fake_worker(url, block_all=enabled)
+
+
+def release_fake_worker(url: str, *, count: int | None = None) -> dict[str, Any]:
+    response = httpx.post(
+        f"{url}/_control/release",
+        headers=fake_worker_headers(),
+        json={"count": count},
+        timeout=5.0,
+    )
+    response.raise_for_status()
+    result: dict[str, Any] = response.json()
+    return result
 
 
 def fake_worker_last_request(url: str) -> dict[str, Any] | None:
