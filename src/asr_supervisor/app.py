@@ -192,9 +192,7 @@ def create_supervisor_app(
                 extra=_log_extra(request, "request.failed", 500, started),
             )
             response = _error_response(500, "internal supervisor error", code="supervisor_error")
-        duration_ms = round((time.perf_counter() - started) * 1000, 3)
         payload = _log_extra(request, "request.completed", response.status_code, started)
-        payload["duration_ms"] = duration_ms
         response.headers["X-Request-ID"] = request_id
         log_level = logging.INFO if response.status_code < 400 else logging.WARNING
         logger.log(log_level, "supervisor request completed", extra=payload)
@@ -243,7 +241,6 @@ def create_supervisor_app(
         dependencies=[Depends(require_internal_token)],
     )
     async def get_worker(model_id: str, request: Request) -> SupervisorWorkerStatus:
-        request.state.model_id = model_id
         status = manager.status(model_id)
         request.state.worker_id = status.worker_id
         return status
@@ -258,7 +255,6 @@ def create_supervisor_app(
         request: Request,
         body: EnsureWorkerRequest | None = None,
     ) -> EnsureWorkerResponse:
-        request.state.model_id = model_id
         request_id = getattr(request.state, "request_id", None)
         if body is not None and body.request_id:
             request_id = body.request_id
@@ -277,7 +273,6 @@ def create_supervisor_app(
         body: ReleaseWorkerRequest,
         request: Request,
     ) -> ReleaseWorkerResponse:
-        request.state.model_id = model_id
         active = await manager.release_worker(model_id, body.lease_id)
         status = manager.status(model_id)
         request.state.worker_id = status.worker_id
@@ -289,7 +284,6 @@ def create_supervisor_app(
         dependencies=[Depends(require_internal_token)],
     )
     async def stop_worker(model_id: str, request: Request) -> StopWorkerResponse:
-        request.state.model_id = model_id
         status = await manager.stop_worker(
             model_id, request_id=getattr(request.state, "request_id", None)
         )

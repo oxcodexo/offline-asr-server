@@ -22,7 +22,9 @@ Files:
 - `docker/gateway.Dockerfile` — Python 3.12, FastAPI/Uvicorn/ONNX Runtime,
   ffmpeg, bundled Silero VAD, no Docker socket, non-root `gateway` user.
 - `docker/supervisor.Dockerfile` — Python 3.12 control plane, no model
-  runtimes or secrets copied into the image.
+  runtimes or secrets copied into the image. This is the additional supervisor
+  image alongside the gateway and three worker runtime images; only images for
+  adapters of enabled models need to be built for a given deployment.
 - `config/gateway.example.toml` — includes `[ops]` and `[supervisor]`.
 - `config/supervisor.example.toml` — lifecycle settings and pinned image
   allowlist.
@@ -38,6 +40,11 @@ the state directory into workers using the manifest/config absolute paths:
   image.
 - `/models` — read-only model snapshot root (paths such as
   `/models/fihria-asr-0.6b` in the manifest).
+- If model snapshots live outside `/models`, add the same absolute path as a
+  read-only bind mount to both `gateway` and `supervisor` (for example in a
+  Compose override file). Both validate manifest snapshot files inside their
+  containers, and the supervisor passes that same host path to worker
+  bind mounts through the host Docker daemon.
 - Secrets are bind-mounted read-only into gateway and supervisor at
   `/run/secrets/asr-secrets.toml`; they are never copied into images.
 
@@ -78,6 +85,8 @@ supervisor publishes none.
   ownership labels.
 - `[docker] startup_timeout_seconds` (alias `worker_startup_timeout_seconds`)
   defaults to `300`; `request_timeout_seconds` bounds health probes.
+- `lease_ttl_seconds` (default `900`) expires abandoned request leases; keep it
+  above the gateway worker request timeout so in-flight work keeps its lease.
 - `[manifest]` and `[state]` paths are resolved relative to the supervisor
   config directory if not absolute.
 
@@ -96,8 +105,9 @@ snapshot directory and shared state directory mounted read-only at identical
 absolute paths, offline environment variables (`HF_HUB_OFFLINE=1`,
 `TRANSFORMERS_OFFLINE=1`, telemetry disabled, etc.), the internal token, model
 path/ID, GPU IDs, GPU memory utilization, tensor-parallel size, adapter
-options JSON, host/port, and `NVIDIA_DRIVER_CAPABILITIES=compute,utility`.
-Docker `DeviceRequests` request only the model's declared `gpu_ids`.
+options JSON, host/port, `NVIDIA_DRIVER_CAPABILITIES=compute,utility`, and
+`NVIDIA_VISIBLE_DEVICES` restricted to the declared GPU IDs. Docker
+`DeviceRequests` also request only the model's declared `gpu_ids`.
 
 Cleanup and orphan reconciliation only touch containers matching both
 `asr.managed=true` and this supervisor's `asr.stack` (and model ID when
@@ -116,13 +126,15 @@ or removed.
   after `idle_ttl_seconds` (manifest default `900` seconds). Preload models stay
   warm.
 - **Startup timeout:** after creating/starting a worker, the supervisor polls
-  `GET /health` (with the internal token) until `startup_timeout_seconds`. On
-  timeout it removes the failed container, marks the model `unhealthy`, logs a
+  container state and `GET /health` (with the internal token) until
+  `startup_timeout_seconds`. An exited container fails immediately; timeout or
+  early exit removes the failed container, marks the model `unhealthy`, logs a
   clear error, and degrades supervisor readiness.
 - **Crash/unhealthy recovery:** the maintenance loop inspects each running
   worker container and probes its health. Crashed containers or repeated health
-  failures remove and recreate the worker. Leases held by requests remain
-  attached to the model while recreation happens.
+  failures remove and recreate the worker, and unhealthy models are retried on
+  subsequent health ticks (including failed preloads). Leases held by requests
+  remain attached to the model while recreation happens.
 - **Orphan cleanup:** at startup the supervisor lists managed containers for
   its stack and removes leftovers from a previous run before starting preloads.
 
@@ -140,7 +152,10 @@ The supervisor private API (reachable only on `asr_internal`, no host port):
 
 All `/v1/workers...` endpoints require `Authorization: Bearer <internal token>`
 from the shared secrets file. Unknown or disabled model IDs return 404; invalid
-or missing tokens return 401.
+or missing tokens return 401. `/healthz` and `/readyz` are unauthenticated
+probes on the private network (no host ports) used by Compose health checks
+and gateway readiness; the supervisor health check targets `/readyz` so a
+degraded control plane is visible in `docker compose ps`.
 
 ## Gateway routing and readiness
 

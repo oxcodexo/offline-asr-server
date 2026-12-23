@@ -197,24 +197,13 @@ class HttpDockerClient:
         return containers
 
     async def get_container(self, container_id: str) -> ContainerInfo | None:
-        timeout = httpx.Timeout(self._request_timeout_seconds, connect=5.0)
-        try:
-            async with httpx.AsyncClient(
-                base_url="http://docker",
-                transport=self._transport(),
-                timeout=timeout,
-                trust_env=False,
-            ) as client:
-                response = await client.get(f"/containers/{container_id}/json")
-        except httpx.HTTPError as exc:
-            raise DockerError(f"Docker API GET container failed: {exc.__class__.__name__}") from exc
+        response = await self._request(
+            "GET",
+            f"/containers/{container_id}/json",
+            accepted=(200, 404),
+        )
         if response.status_code == 404:
             return None
-        if response.status_code != 200:
-            raise DockerError(
-                f"Docker API GET container {container_id} failed with HTTP "
-                f"{response.status_code}: {_docker_error_message(response)}"
-            )
         try:
             payload = response.json()
         except ValueError as exc:

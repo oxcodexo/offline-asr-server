@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Self
 
 from pydantic import (
     AliasChoices,
@@ -14,7 +13,6 @@ from pydantic import (
     SecretStr,
     ValidationError,
     field_validator,
-    model_validator,
 )
 
 from asr_gateway.manifest import ADAPTERS, Manifest, ManifestError, load_manifest
@@ -154,10 +152,6 @@ class SupervisorSecrets(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     worker: _WorkerSecret
-
-    @model_validator(mode="after")
-    def _noop(self) -> Self:
-        return self
 
 
 @dataclass(frozen=True)

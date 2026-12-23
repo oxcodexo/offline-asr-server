@@ -16,6 +16,7 @@ from asr_gateway.logging_setup import configure_logging
 from asr_gateway.ops import create_ops_app
 
 logger = logging.getLogger("asr_gateway.startup")
+OPS_START_TIMEOUT_SECONDS = 5.0
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -62,9 +63,21 @@ def main(argv: list[str] | None = None) -> None:
     )
     ops_thread = threading.Thread(target=ops_server.run, name="asr-gateway-ops", daemon=True)
     ops_thread.start()
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + OPS_START_TIMEOUT_SECONDS
     while not ops_server.started and ops_thread.is_alive() and time.monotonic() < deadline:
         time.sleep(0.01)
+    if not ops_server.started:
+        logger.error(
+            "ops.listener.failed",
+            extra={
+                "event": "ops.listener.failed",
+                "host": settings.gateway.ops.host,
+                "port": settings.gateway.ops.port,
+            },
+        )
+        ops_server.should_exit = True
+        ops_thread.join(timeout=OPS_START_TIMEOUT_SECONDS)
+        raise SystemExit(1)
 
     try:
         uvicorn.run(
@@ -76,7 +89,7 @@ def main(argv: list[str] | None = None) -> None:
         )
     finally:
         ops_server.should_exit = True
-        ops_thread.join(timeout=5)
+        ops_thread.join(timeout=OPS_START_TIMEOUT_SECONDS)
 
 
 if __name__ == "__main__":

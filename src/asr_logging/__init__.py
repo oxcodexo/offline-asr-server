@@ -17,6 +17,8 @@ EXTRA_FIELDS = (
     "request_id",
     "method",
     "path",
+    "host",
+    "port",
     "status_code",
     "duration_ms",
     "api_key_label",

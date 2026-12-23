@@ -14,6 +14,14 @@ The private internal service that owns Docker access and manages model worker co
 
 A short-lived or preloaded container serving one configured model. Workers expose the internal worker contract on the private network and are created from a runtime image according to the model manifest.
 
+## Managed worker container
+
+A worker container created by the supervisor with ownership labels: `asr.managed=true`, `asr.stack` (the supervisor's stack ID), `asr.model-id`, `asr.worker-id`, `asr.adapter`, and `asr.runtime`. Stopping, removal, and orphan reaping only touch containers carrying the managed label and matching stack ID (plus model ID for per-model cleanup); unlabeled and other-stack containers are never modified.
+
+## Stack ID
+
+The supervisor's ownership scope for managed worker containers (default `stt-server`), stored in the `asr.stack` label. It is distinct from a worker's runtime stack (qwen-asr/Transformers 4, vLLM, or Transformers 5).
+
 ## Worker runtime image
 
 One of the three pinned images that contain a model runtime and adapters: `worker-qwen-hf` (qwen-asr/Transformers 4 stack), `worker-vllm` (vLLM stack), or `worker-transformers5` (Transformers 5 stack).

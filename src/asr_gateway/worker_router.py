@@ -39,7 +39,7 @@ class SupervisorWorkerRouter:
             await self._client.release_worker(model.id, route.lease_id, request_id=request_id)
         except SupervisorUnavailable as exc:
             logger.warning(
-                "worker lease release failed",
+                "worker.lease.release_failed",
                 extra={
                     "event": "worker.lease.release_failed",
                     "model_id": model.id,

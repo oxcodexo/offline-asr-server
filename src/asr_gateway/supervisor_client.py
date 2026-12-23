@@ -184,7 +184,7 @@ class SupervisorClient:
         return ControlPlaneHealth(ready=False, detail="supervisor is degraded")
 
 
-def _error_message(response: httpx.Response) -> str | None:
+def _error_field(response: httpx.Response, field: str) -> str | None:
     try:
         payload = response.json()
     except ValueError:
@@ -193,25 +193,18 @@ def _error_message(response: httpx.Response) -> str | None:
         return None
     error = payload.get("error")
     if isinstance(error, dict):
-        message = error.get("message")
-        if isinstance(message, str) and message:
-            return message
+        value = error.get(field)
+        if isinstance(value, str) and value:
+            return value
     return None
+
+
+def _error_message(response: httpx.Response) -> str | None:
+    return _error_field(response, "message")
 
 
 def _error_code(response: httpx.Response) -> str | None:
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    error = payload.get("error")
-    if isinstance(error, dict):
-        code = error.get("code")
-        if isinstance(code, str) and code:
-            return code
-    return None
+    return _error_field(response, "code")
 
 
 def _retry_after(response: httpx.Response) -> int:

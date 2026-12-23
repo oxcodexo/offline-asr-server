@@ -24,6 +24,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -63,7 +64,7 @@ def list_worker_containers(
     model_id: str,
     stack_id: str,
     *,
-    docker_runner: Any = run_docker,
+    docker_runner: Callable[..., str] = run_docker,
 ) -> list[WorkerContainer]:
     output = docker_runner(
         [
@@ -99,7 +100,7 @@ def list_worker_containers(
 def inspect_container(
     container_id: str,
     *,
-    docker_runner: Any = run_docker,
+    docker_runner: Callable[..., str] = run_docker,
 ) -> dict[str, Any]:
     output = docker_runner(["inspect", container_id])
     try:
@@ -173,7 +174,7 @@ def check_worker_health(
     container_id: str,
     *,
     inspect_data: dict[str, Any],
-    docker_runner: Any = run_docker,
+    docker_runner: Callable[..., str] = run_docker,
 ) -> dict[str, Any]:
     env = inspect_env(inspect_data)
     token = env.get("ASR_WORKER_INTERNAL_TOKEN")
@@ -207,7 +208,6 @@ def build_multipart(
     audio: Path,
     *,
     model_id: str,
-    request_id: str,
 ) -> tuple[bytes, str]:
     boundary = f"----asr-verify-{uuid.uuid4().hex}"
     content_type = mimetypes.guess_type(audio.name)[0] or "application/octet-stream"
@@ -266,9 +266,7 @@ def transcribe(
     timeout: float,
     request_id: str = "docker-stack-verification",
 ) -> dict[str, Any]:
-    body, content_type = build_multipart(
-        audio, model_id=model_id, request_id=request_id
-    )
+    body, content_type = build_multipart(audio, model_id=model_id)
     status_code, payload = request_json(
         f"{gateway_url.rstrip('/')}/v1/audio/transcriptions",
         method="POST",
@@ -294,7 +292,7 @@ def wait_for_running_worker(
     model_id: str,
     stack_id: str,
     timeout: float,
-    docker_runner: Any = run_docker,
+    docker_runner: Callable[..., str] = run_docker,
 ) -> WorkerContainer:
     deadline = time.monotonic() + timeout
     while True:
@@ -321,8 +319,8 @@ def wait_for_idle_removal(
     stack_id: str,
     idle_timeout: float,
     poll_interval: float,
-    docker_runner: Any = run_docker,
-    on_poll: Any = None,
+    docker_runner: Callable[..., str] = run_docker,
+    on_poll: Callable[[list[WorkerContainer]], None] | None = None,
 ) -> float:
     started = time.monotonic()
     deadline = started + idle_timeout + max(30.0, poll_interval * 3)
@@ -408,12 +406,15 @@ def verify(args: argparse.Namespace) -> dict[str, Any]:
         docker_runner=docker_runner,
         on_poll=report_poll,
     )
+    inspect_config = inspect_data.get("Config")
+    labels = inspect_config.get("Labels") if isinstance(inspect_config, dict) else None
+    worker_id = labels.get("asr.worker-id") if isinstance(labels, dict) else None
     return {
         "status": "ok",
         "model_id": model_id,
         "stack_id": stack_id,
         "worker_container": container.name,
-        "worker_id": inspect_data.get("Config", {}).get("Labels", {}).get("asr.worker-id"),
+        "worker_id": worker_id,
         "request_seconds": round(request_seconds, 3),
         "health": health,
         "transcription": result,

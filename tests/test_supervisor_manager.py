@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from asr_supervisor.docker import DockerError
 from asr_supervisor.health import HttpWorkerHealthProbe
 from asr_supervisor.manager import WorkerManager, WorkerStartupError
 from tests.supervisor_support import (
@@ -412,6 +413,105 @@ def test_expired_lease_does_not_keep_worker_alive(tmp_path: Path, worker_url: st
     run(scenario())
 
 
-def test_manager_clock_defaults_to_monotonic() -> None:
-    # Guard against accidentally replacing the injectable clock with wall time.
-    assert isinstance(time.monotonic(), float)
+def test_unhealthy_preload_is_recreated_by_maintenance(
+    tmp_path: Path, worker_url: str
+) -> None:
+    async def scenario() -> None:
+        files = write_supervisor_files(
+            tmp_path,
+            models=[fake_model_spec(tmp_path, "preload-model", preload=True)],
+            startup_timeout_seconds=0.05,
+            health_poll_interval_seconds=0.01,
+            request_timeout_seconds=0.05,
+            health_check_interval_seconds=60.0,
+            idle_check_interval_seconds=60.0,
+        )
+        docker = FakeDockerClient()
+        manager = make_manager(files, docker, worker_url)
+        control_fake_worker(worker_url, health_failing=True)
+        try:
+            await manager.start()
+            await async_wait_until(
+                lambda: manager.status("preload-model").state == "unhealthy",
+                message="preload startup failure was not recorded",
+            )
+            assert docker.containers_for_model("preload-model") == []
+            assert manager.readiness().status == "degraded"
+
+            control_fake_worker(
+                worker_url, health_failing=False, health_fail_count=0
+            )
+            await manager.maintenance_tick(run_health=True, run_idle=False)
+            await async_wait_until(
+                lambda: manager.status("preload-model").state == "running",
+                message="unhealthy preload was not recreated",
+            )
+            assert len(docker.specs_for_model("preload-model")) == 2
+            assert manager.readiness().status == "ok"
+        finally:
+            control_fake_worker(
+                worker_url, health_failing=False, health_fail_count=0
+            )
+            await manager.stop()
+
+    run(scenario())
+
+
+def test_startup_fails_early_when_container_exits(
+    tmp_path: Path, worker_url: str
+) -> None:
+    async def scenario() -> None:
+        files = write_supervisor_files(
+            tmp_path,
+            models=[fake_model_spec(tmp_path, "exit-model")],
+            startup_timeout_seconds=5.0,
+            health_poll_interval_seconds=0.01,
+            health_check_interval_seconds=60.0,
+            idle_check_interval_seconds=60.0,
+        )
+        docker = FakeDockerClient()
+        docker.exit_on_start = True
+        manager = make_manager(files, docker, worker_url)
+        started = time.monotonic()
+        try:
+            await manager.start()
+            with pytest.raises(WorkerStartupError) as error:
+                await manager.ensure_worker("exit-model", request_id="req-exit")
+
+            assert error.value.code == "worker_exited"
+            assert "exited during startup" in str(error.value)
+            assert time.monotonic() - started < 1.0
+            assert docker.containers_for_model("exit-model") == []
+            assert manager.status("exit-model").state == "unhealthy"
+        finally:
+            await manager.stop()
+
+    run(scenario())
+
+
+def test_readiness_degrades_when_docker_is_unavailable_and_recovers(
+    tmp_path: Path, worker_url: str
+) -> None:
+    async def scenario() -> None:
+        files = write_supervisor_files(
+            tmp_path,
+            models=[fake_model_spec(tmp_path, "lazy-model")],
+            health_check_interval_seconds=60.0,
+            idle_check_interval_seconds=60.0,
+        )
+        docker = FakeDockerClient()
+        docker.list_error = DockerError("docker socket unavailable")
+        manager = make_manager(files, docker, worker_url)
+        try:
+            await manager.start()
+            assert manager.readiness().status == "degraded"
+
+            docker.list_error = None
+            route = await manager.ensure_worker("lazy-model", request_id="req-recover")
+            assert manager.status("lazy-model").state == "running"
+            assert manager.readiness().status == "ok"
+            await manager.release_worker("lazy-model", route.lease_id)
+        finally:
+            await manager.stop()
+
+    run(scenario())

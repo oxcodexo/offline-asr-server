@@ -86,10 +86,8 @@ def create_app_from_settings(
             request_timeout_seconds=settings.gateway.supervisor.request_timeout_seconds,
             health_timeout_seconds=settings.gateway.supervisor.health_timeout_seconds,
         )
-        app.state.supervisor_client = supervisor_client
         app.state.worker_router = SupervisorWorkerRouter(supervisor_client)
     else:
-        app.state.supervisor_client = None
         app.state.worker_router = StaticWorkerRouter()
     app.state.vad_detector = (
         vad_detector

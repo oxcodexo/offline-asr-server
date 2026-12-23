@@ -9,11 +9,11 @@ The target Ubuntu host with 2×H200 GPUs has no internet access at runtime. It a
 
 ## Decision
 
-Pin the build baseline to NVIDIA driver R580+ (CUDA 13.x): vLLM v0.35.0 CUDA 13.2 image for `worker-vllm`, CUDA 13.x PyTorch in `worker-qwen-hf` and `worker-transformers5`, Python 3.12 in Python-built images, and CUDA 13.2-compatible runtime constraints. On a connected machine, build the four images and export them with `docker save` (compressed) into an offline bundle alongside Compose configuration, example manifests/keys, scripts, and docs. The bundle never contains weights. Target scripts validate prerequisites (OS, driver >= R580, Docker, Compose, NVIDIA runtime, GPU count/visibility, disk, ports, manifest validity, and model paths), load images, start gateway/supervisor, and run GPU smoke/load checks. If the target driver is older than R580, image pins must be adjusted on the connected build host before bundling.
+Pin the build baseline to NVIDIA driver R580+ (CUDA 13.x): vLLM v0.35.0 CUDA 13.2 image for `worker-vllm`, CUDA 13.x PyTorch in `worker-qwen-hf` and `worker-transformers5`, Python 3.12 in Python-built images, and CUDA 13.2-compatible runtime constraints. On a connected machine, build the five images (gateway, supervisor, and three worker runtime images) and export them with `docker save` (compressed) into an offline bundle alongside Compose configuration, example manifests/keys, scripts, and docs. The bundle never contains weights. Target scripts validate prerequisites (OS, driver >= R580, Docker, Compose, NVIDIA runtime, GPU count/visibility, disk, ports, manifest validity, and model paths), load images, start gateway/supervisor, and run GPU smoke/load checks. If the target driver is older than R580, image pins must be adjusted on the connected build host before bundling.
 
 ## Consequences
 
 - The offline host needs no registry, package index, or network access; only model snapshot directories must be copied separately.
-- The bundle is large because it contains three CUDA worker images plus the small gateway image; this is accepted as the cost of self-contained offline delivery.
+- The bundle is large because it contains three CUDA worker images plus the small gateway and supervisor images; this is accepted as the cost of self-contained offline delivery.
 - Older drivers are not supported by default; preflight fails clearly with the required baseline.
 - There is no GGUF/CPU fallback in v1; GPU BF16 snapshots are the supported model format.

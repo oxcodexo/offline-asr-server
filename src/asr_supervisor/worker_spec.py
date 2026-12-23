@@ -54,16 +54,18 @@ def build_worker_container_spec(
     spec_info = ADAPTERS[model.adapter]
     worker_id = worker_id_for(stack_id, model.id)
     model_path = str(model.path)
+    gpu_ids = ",".join(str(gpu_id) for gpu_id in model.gpu_ids)
 
     env: dict[str, str] = {
         **OFFLINE_ENVIRONMENT,
         "NVIDIA_DRIVER_CAPABILITIES": "compute,utility",
+        "NVIDIA_VISIBLE_DEVICES": gpu_ids or "none",
         "ASR_WORKER_MODEL_ID": model.id,
         "ASR_WORKER_MODEL_PATH": model_path,
         "ASR_WORKER_ADAPTER": model.adapter,
         "ASR_WORKER_INTERNAL_TOKEN": internal_token,
         "ASR_WORKER_GPU_ID": str(model.gpu_ids[0]) if model.gpu_ids else "0",
-        "ASR_WORKER_GPU_IDS": ",".join(str(gpu_id) for gpu_id in model.gpu_ids),
+        "ASR_WORKER_GPU_IDS": gpu_ids,
         "ASR_WORKER_GPU_MEMORY_UTILIZATION": str(model.gpu_memory_utilization),
         "ASR_WORKER_TENSOR_PARALLEL_SIZE": str(model.tensor_parallel_size),
         "ASR_WORKER_ADAPTER_OPTIONS": json.dumps(

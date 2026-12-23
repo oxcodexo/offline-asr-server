@@ -17,7 +17,7 @@ path = "/etc/asr/models.toml"
 directory = "/var/lib/asr"
 
 [docker]
-# Unix socket mounted read-only into the supervisor container only.
+# Unix socket mounted into the supervisor container only.
 socket_path = "/var/run/docker.sock"
 # Workers attach only to this private Docker network and publish no host ports.
 network = "asr_internal"
@@ -33,6 +33,8 @@ health_failures_before_recreate = 3
 # Lazy models unload after the manifest idle_ttl_seconds (default 900 s).
 idle_check_interval_seconds = 5
 stop_timeout_seconds = 10
+# Keep lease TTL above the gateway worker request timeout so an in-flight
+# request never loses its lease before the gateway releases it.
 lease_ttl_seconds = 900
 request_timeout_seconds = 5
 

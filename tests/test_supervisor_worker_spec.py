@@ -58,6 +58,7 @@ def test_worker_container_spec_passes_manifest_settings_and_read_only_mounts(
     for key, value in OFFLINE_ENVIRONMENT.items():
         assert spec.env[key] == value
     assert spec.env["NVIDIA_DRIVER_CAPABILITIES"] == "compute,utility"
+    assert spec.env["NVIDIA_VISIBLE_DEVICES"] == "1,3"
     assert spec.env["ASR_WORKER_MODEL_ID"] == "fake-echo"
     assert spec.env["ASR_WORKER_MODEL_PATH"] == str(files.model_paths["fake-echo"])
     assert spec.env["ASR_WORKER_ADAPTER"] == "fake"

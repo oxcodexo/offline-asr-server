@@ -24,9 +24,7 @@ from asr_supervisor.docker import (
     LABEL_MANAGED,
     LABEL_MODEL_ID,
     LABEL_STACK,
-    ContainerDeviceRequest,
     ContainerInfo,
-    ContainerMount,
     ContainerSpec,
     DockerError,
 )
@@ -221,7 +219,6 @@ class FakeDockerClient:
 
     def __init__(self) -> None:
         self._containers: dict[str, ContainerInfo] = {}
-        self._specs: dict[str, ContainerSpec] = {}
         self._next_id = 1
         self.removed_ids: list[str] = []
         self.stopped_ids: list[str] = []
@@ -229,6 +226,7 @@ class FakeDockerClient:
         self.list_error: Exception | None = None
         self.create_error: Exception | None = None
         self.start_error: Exception | None = None
+        self.exit_on_start: bool = False
 
     @property
     def containers(self) -> dict[str, ContainerInfo]:
@@ -307,7 +305,6 @@ class FakeDockerClient:
             state="created",
         )
         self._containers[container_id] = info
-        self._specs[container_id] = spec
         self.create_requests.append(spec)
         return info
 
@@ -322,7 +319,9 @@ class FakeDockerClient:
             name=container.name,
             image=container.image,
             labels=dict(container.labels),
-            state="running",
+            state="exited" if self.exit_on_start else "running",
+            status="exited" if self.exit_on_start else "running",
+            exit_code=1 if self.exit_on_start else None,
         )
 
     async def stop_container(self, container_id: str, *, timeout: float = 10.0) -> None:
@@ -342,7 +341,6 @@ class FakeDockerClient:
     async def remove_container(self, container_id: str, *, force: bool = True) -> None:
         self.removed_ids.append(container_id)
         self._containers.pop(container_id, None)
-        self._specs.pop(container_id, None)
 
 
 @contextmanager
@@ -426,16 +424,4 @@ def orphan_container(
         image="asr/worker-fake:0.1.0",
         labels=labels,
         state="running",
-    )
-
-
-def make_spec_without_device_requests() -> ContainerSpec:
-    return ContainerSpec(
-        name="worker",
-        image="asr/worker-fake:0.1.0",
-        labels={LABEL_MANAGED: "true"},
-        mounts=(ContainerMount(source="/models/x", target="/models/x", read_only=True),),
-        device_requests=(
-            ContainerDeviceRequest(driver="nvidia", device_ids=("0",)),
-        ),
     )

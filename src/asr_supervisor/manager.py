@@ -52,7 +52,6 @@ class _WorkerRecord:
     model: ModelEntry
     worker_id: str
     runtime: str
-    image: str | None
     state: WorkerState = "stopped"
     container_id: str | None = None
     address: str | None = None
@@ -92,13 +91,13 @@ class WorkerManager:
                 model=entry,
                 worker_id=worker_id_for(self._settings.docker.stack_id, entry.id),
                 runtime=runtime,
-                image=self._settings.image_for_adapter(entry.adapter),
             )
         self._start_tasks: dict[str, asyncio.Task[None]] = {}
         self._stop_tasks: dict[str, asyncio.Task[None]] = {}
         self._maintenance_task: asyncio.Task[None] | None = None
         self._started = False
         self._shutting_down = False
+        self._docker_degraded = False
 
     @property
     def started(self) -> bool:
@@ -189,6 +188,10 @@ class WorkerManager:
                     return self._lease(record, lease_ttl, started=False)
                 if record.state == "stopping":
                     wait_task = self._stop_tasks.get(model_id)
+                    if wait_task is None:
+                        record.state = "stopped"
+                        record.container_id = None
+                        record.address = None
                 else:
                     wait_task = self._start_tasks.get(model_id)
                     if wait_task is None:
@@ -247,7 +250,11 @@ class WorkerManager:
             record.model.id for record in self._records.values() if record.state == "unhealthy"
         ]
         return SupervisorReadiness(
-            status="degraded" if unhealthy or not self._started else "ok",
+            status=(
+                "degraded"
+                if unhealthy or not self._started or self._docker_degraded
+                else "ok"
+            ),
             unhealthy_models=unhealthy,
         )
 
@@ -266,6 +273,16 @@ class WorkerManager:
         if run_health:
             for record in running:
                 await self._check_running(record)
+            async with self._lock:
+                unhealthy = [
+                    record
+                    for record in self._records.values()
+                    if record.state == "unhealthy" and not self._shutting_down
+                ]
+            for record in unhealthy:
+                await self._schedule_start(
+                    record, request_id=None, reason="unhealthy_retry"
+                )
         if run_idle:
             now = self._clock()
             to_stop: list[_WorkerRecord] = []
@@ -329,6 +346,7 @@ class WorkerManager:
         try:
             container = await self._docker.get_container(record.container_id)
         except DockerError as exc:
+            self._docker_degraded = True
             logger.warning(
                 "worker inspect failed",
                 extra={
@@ -340,6 +358,7 @@ class WorkerManager:
                 },
             )
             return
+        self._docker_degraded = False
         if container is None or container.state != "running":
             logger.warning(
                 "worker container crashed",
@@ -457,7 +476,7 @@ class WorkerManager:
             "worker.container.recreating" if log_recreate else "worker.container.starting"
         )
         logger.info(
-            "worker.container.recreating" if log_recreate else "worker.container.starting",
+            starting_event,
             extra={
                 **log_extra,
                 "event": starting_event,
@@ -487,12 +506,22 @@ class WorkerManager:
             container = await self._docker.create_container(spec)
             record.container_id = container.id
             await self._docker.start_container(container.id)
+            self._docker_degraded = False
             address = self._address_resolver.resolve(model_id, container.name or spec.name)
             timeout = self._settings.docker.startup_timeout_seconds
             deadline = self._clock() + timeout
             poll_interval = self._settings.docker.health_poll_interval_seconds
             request_timeout = self._settings.docker.request_timeout_seconds
             while True:
+                current = await self._docker.get_container(container.id)
+                if current is None or current.state != "running":
+                    state_name = current.state if current is not None else "missing"
+                    raise WorkerStartupError(
+                        model_id,
+                        f"worker container for model {model_id!r} exited during startup "
+                        f"(state={state_name!r})",
+                        code="worker_exited",
+                    )
                 remaining = max(0.0, deadline - self._clock())
                 probe_timeout = max(0.05, min(request_timeout, remaining or 0.05))
                 healthy = await self._health.check(
@@ -636,6 +665,7 @@ class WorkerManager:
         try:
             containers = await self._docker.list_containers(labels=labels)
         except DockerError as exc:
+            self._docker_degraded = True
             logger.error(
                 "supervisor orphan listing failed",
                 extra={
@@ -645,6 +675,7 @@ class WorkerManager:
                 },
             )
             return
+        self._docker_degraded = False
         removed: list[str] = []
         for container in containers:
             if not self._is_managed(container):
