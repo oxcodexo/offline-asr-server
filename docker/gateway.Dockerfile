@@ -10,8 +10,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python -m pip install --no-cache-dir --upgrade pip setuptools wheel \
-    && python -m pip install --no-cache-dir \
+COPY docker/lockfiles/gateway.txt /tmp/constraints.txt
+RUN python -m pip install --no-cache-dir --upgrade -c /tmp/constraints.txt \
+        "pip==26.3.1" "setuptools==84.2.1" "wheel==0.48.0" \
+    && python -m pip install --no-cache-dir -c /tmp/constraints.txt \
         "fastapi==0.168.4" \
         "pydantic==2.14.4" \
         "uvicorn[standard]==0.58.0" \
@@ -37,6 +39,8 @@ RUN python -c "from importlib.metadata import version; \
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin gateway \
     && mkdir -p /models /var/lib/asr \
     && chown gateway:gateway /var/lib/asr
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9090/healthz', timeout=2)"
 
 USER gateway
 EXPOSE 8080 9090

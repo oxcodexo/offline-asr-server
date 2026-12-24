@@ -1,0 +1,647 @@
+# Offline deployment runbook (bundle, preflight, target stack)
+
+This runbook covers the air-gapped Ubuntu target with two NVIDIA H200 GPUs
+(2×H200 baseline), Docker Engine, the Compose v2 plugin, NVIDIA driver R580 or
+newer (CUDA 13.x baseline), and the NVIDIA Container Toolkit. Model weights are
+never in the repository, container images, or offline bundle; they are copied
+to the target as complete local Hugging Face snapshot directories.
+
+The target stack has two long-running Compose services:
+
+- `gateway` — public OpenAI-compatible API on `:8080`, ops listener bound on
+  host `127.0.0.1:9090` (`/healthz`, `/readyz`, `/metrics`), optional
+  `/v1/admin/*` API, shared state mounted read-write, no Docker socket.
+- `supervisor` — private control plane on the internal `asr_internal` network,
+  the only service with `/var/run/docker.sock`; it creates/starts/stops one
+  worker container per enabled model from the pinned worker images.
+
+Workers are not Compose services. The supervisor creates them on demand (or
+preloads them) with no published host ports, read-only model/state mounts, and
+only the GPUs declared in the model manifest. See `docs/supervisor.md` for
+lifecycle behavior and the admin/ops endpoints.
+
+## 1. Build the offline bundle on a connected Linux host
+
+Prerequisites on the connected build machine:
+
+- Linux x86_64 with Docker Engine and BuildKit/buildx, plus network access to
+  Docker Hub, PyPI, and `download.pytorch.org`.
+- This repository checkout at the release commit (Python 3.12+ is needed for
+  the bundle scripts; the repository tests use Python 3.12 and `uv`).
+- No model weights or secrets are needed to build images.
+
+Build the five pinned production images (`gateway`, `supervisor`,
+`worker-qwen-hf`, `worker-vllm`, `worker-transformers5`), export each with
+`docker save | gzip`, assemble the bundle, verify it, and optionally pack an
+archive:
+
+```sh
+python3 scripts/build_offline_bundle.py \
+  --output dist/asr-offline-bundle \
+  --archive dist/asr-offline-bundle.tar.gz
+```
+
+Useful options:
+
+- `--output DIR` — configurable output directory (default
+  `dist/asr-offline-bundle`). A non-empty existing directory requires
+  `--force` to replace it.
+- `--version LABEL` — bundle metadata version label (defaults to the project
+  version).
+- `--archive PATH` — additionally create and verify a `.tar.gz`/`.tgz`/`.tar`
+  archive with one top-level `asr-offline-bundle/` directory.
+- `--dry-run` — validate the source tree and print the exact Docker build/export
+  plan and bundle layout without invoking Docker or writing files.
+
+The resulting bundle layout is verified and checksummed:
+
+| Path | Purpose |
+| --- | --- |
+| `compose.yaml` | Production Compose file (image-only, `pull_policy: never`, gateway + supervisor, restart `unless-stopped`, healthchecks, public `8080` and localhost `127.0.0.1:9090` mappings). |
+| `images/*.tar.gz` | Compressed `docker save` tarballs for all five pinned images. |
+| `config/*.example.toml` | Example gateway, supervisor, model manifest (all templates disabled), and secrets files with placeholders. Concrete `*.toml` files, real secrets, runtime state, and model weights are forbidden. |
+| `scripts/` | Preflight, image loader, start/stop/status/logs, bundle verification, stack verification, and worker acceptance scripts. |
+| `lib/` | Pure-stdlib deployment and shared manifest-validator modules copied for the target host; no gateway pydantic dependencies are needed for preflight. |
+| `docs/` | This runbook, worker/supervisor docs, and ADRs. |
+| `bundle-manifest.json` | Bundle version, image metadata, and per-file SHA-256/size records. |
+| `SHA256SUMS` | SHA-256 checksums for every file in the bundle (including `bundle-manifest.json`). |
+
+The builder rejects attempts to assemble weights (`.safetensors`, `.gguf`,
+etc.), concrete secrets/config files, state directories, or symlinks.
+
+### 1.1 Pinned images, lockfiles, and rebuilding with alternate pins
+
+Each `docker/*.Dockerfile` pins its base image by digest (or version + digest
+for `vllm/vllm-openai:v0.35.0`), direct runtime package versions, and installs
+from the reproducible transitive constraints in
+`docker/lockfiles/<image>.txt`. Generated files are built with
+`uv pip compile` for the image's Python version and platform and are copied
+to `/tmp/constraints.txt` during the build. Python-built images run non-root
+(gateway UID `10001`; qwen-hf and transformers5 workers UID `10001`; vLLM uses
+its non-root `vllm` user). The supervisor intentionally remains root because
+it needs the host Docker socket; it is the only service with that socket.
+Every image has a `HEALTHCHECK` and `.dockerignore` excludes VCS files, local
+state, secrets, caches, tests, and model weights.
+
+Baseline runtime pins:
+
+- `worker-vllm`: `vllm/vllm-openai:v0.35.0` (CUDA 13.2, Python 3.14) +
+  `mistral-common[audio]==1.13.1`.
+- `worker-qwen-hf`: Python 3.12 + `torch==2.9.1+cu130` +
+  `qwen-asr==0.0.6` + `transformers==4.57.6` (no vLLM).
+- `worker-transformers5`: Python 3.12 + `torch==2.9.1+cu130` +
+  `transformers==5.27.1` + `mistral-common[audio]==1.13.1` +
+  `accelerate==1.16.0` (no vLLM).
+- `gateway`/`supervisor`: Python 3.12 slim-bookworm pinned digest,
+  `onnxruntime==1.32.0` (gateway CPU VAD), pinned FastAPI/Pydantic/Uvicorn/HTTPX
+  versions.
+
+**R580+/CUDA 13 baseline:** the target host preflight enforces NVIDIA driver
+R580 or newer and CUDA 13.x (the vLLM v0.35.0 image is CUDA 13.2; the Python
+workers use CUDA 13.x PyTorch wheels). Prefer upgrading the target driver to
+R580+ if it is older. If that is not possible and you must rebuild for a
+different driver, do it on the connected build host before bundling:
+
+1. Adjust the PyTorch CUDA wheel index/tag (`cu130` → the wheel tag compatible
+   with the target driver) in `docker/worker-qwen-hf.Dockerfile` and
+   `docker/worker-transformers5.Dockerfile`, and adjust the pinned
+   `vllm/vllm-openai` release tag/digest in `docker/worker-vllm.Dockerfile` to
+   a vLLM release whose CUDA runtime supports that driver. Keep all direct
+   version pins and the Dockerfile build-time assertions in sync.
+2. Regenerate each affected lockfile from the same direct requirements with
+   `uv pip compile`, for example:
+
+   ```sh
+   uv pip compile --python-version 3.12 \
+     --python-platform x86_64-unknown-linux-gnu --no-header --no-annotate \
+     <direct-requirements> -o docker/lockfiles/worker-qwen-hf.txt
+   ```
+
+   Use the Python version shown in each lockfile header (`3.12` for Python-built
+   images; `3.14` for `worker-vllm`). Keep the lockfile header and direct
+   pins documented.
+3. Update any repository tests that assert the old pins, then run
+   `uv run pytest`, `uv run mypy`, and `uv run ruff check .` on the connected
+   machine.
+4. Rebuild the bundle with `scripts/build_offline_bundle.py`. Note that default
+   preflight is fail-closed to the documented R580+/CUDA 13.x baseline; an
+   intentional alternate baseline is a project change that must also update the
+   baseline constants in `src/asr_deploy/preflight.py`
+   (`REQUIRED_DRIVER_MAJOR`, `REQUIRED_CUDA_MAJOR`) and its tests, and be
+   validated on real GPUs. Older drivers are not supported by default.
+
+## 2. Transfer the bundle to the air-gapped target
+
+Copy either the verified directory tree or the archive over approved media or an
+internal transfer path. For example:
+
+```sh
+scp dist/asr-offline-bundle.tar.gz operator@target:/opt/
+ssh operator@target
+cd /opt
+tar -xzf asr-offline-bundle.tar.gz
+cd asr-offline-bundle
+```
+
+Verify the bundle layout, checksums, and archive member safety before using it:
+
+```sh
+python3 scripts/verify_bundle.py --bundle-dir .
+# If you copied the archive as well:
+python3 scripts/verify_bundle.py --bundle-dir . --archive /opt/asr-offline-bundle.tar.gz
+# Independent check if desired:
+sha256sum -c SHA256SUMS
+```
+
+`verify_bundle.py` fails if any file checksum mismatches, a file is missing or
+unlisted, an image archive is not gzip-compressed, or forbidden state/secret/
+weight files are present. Model snapshots are copied separately (step 3) and
+must never be placed inside the bundle. Run this pristine check before step 4;
+after you copy concrete `config/*.toml` overlays into the extracted bundle, use
+`scripts/verify_bundle.py --bundle-dir . --allow-operator-configs` (the target
+load/start scripts automatically use the same verification mode). It ignores
+only those four operator config overlays while still verifying every bundled
+file, image checksum, and exclusion rule.
+
+## 3. Prepare complete offline Hugging Face snapshots on a connected machine
+
+On a connected machine with access to Hugging Face, download each model to a
+real directory (not a cache symlink). For reproducible releases, pin the model
+revision commit and keep the entire snapshot directory including all safetensors
+shards and index files:
+
+```sh
+# Examples; confirm the exact repository/revision for your approved release.
+hf download fihriaLab/fihrIA-ASR-0.6B --revision <commit> --local-dir /srv/models/fihria-asr-0.6b
+hf download fihriaLab/fihrIA-ASR-1.7B --revision <commit> --local-dir /srv/models/fihria-asr-1.7b
+hf download atlasia/moulsot.v0.3 --revision <commit> --local-dir /srv/models/moulsot-0.3
+hf download mistralai/Voxtral-Mini-3B-2507 --revision <commit> --local-dir /srv/models/voxtral-mini-3b
+hf download mistralai/Voxtral-Small-24B-2507 --revision <commit> --local-dir /srv/models/voxtral-small-24b
+hf download mistralai/Voxtral-Mini-4B-Realtime-2602 --revision <commit> --local-dir /srv/models/voxtral-realtime-4b
+hf download mistralai/Voxtral-Mini-4B-Realtime-Arabic --revision <commit> --local-dir /srv/models/voxtral-realtime-4b-arabic
+```
+
+Copy the completed directories to the target under `/models` (the Compose
+`/models:/models:ro` mount makes the same absolute path visible to gateway,
+supervisor, and workers):
+
+```sh
+rsync -a /srv/models/ target:/models/
+# Ensure the container UID (10001) can traverse and read every file:
+ssh target 'sudo chmod -R a+rX /models'
+```
+
+### Required snapshot contents and BF16-only baseline
+
+The workers validate snapshots read-only at startup and return a non-retryable
+`invalid_snapshot` error on missing/unreadable/malformed files. Preflight also
+validates the required filenames for enabled models using the shared manifest
+validator. Keep these complete contents:
+
+- **`fihria` (fihrIA-ASR 0.6B / 1.7B) and `moulsot` (MoulSot v0.3):**
+  `config.json`, `generation_config.json`, `preprocessor_config.json`,
+  `tokenizer_config.json`, `tokenizer.json`, `vocab.json`, `merges.txt`,
+  `special_tokens_map.json`, `chat_template.json`, BF16 `.safetensors` weights
+  (`model.safetensors`, or `model.safetensors.index.json` with every referenced
+  shard), and for `moulsot` also `added_tokens.json`. The config must be a
+  `qwen3_asr` / `Qwen3ASRForConditionalGeneration` configuration declaring
+  BF16, and tokenizer JSON files must be valid objects with the expected
+  vocab/merges and EOS token metadata.
+- **`voxtral-vllm` (Voxtral Mini 3B 2507 / Small 24B 2507):** required
+  `config.json`, `params.json`, `tekken.json`, and BF16 `.safetensors` weights
+  (`consolidated.safetensors`, `consolidated*.safetensors` shards/index, or
+  `model.safetensors` / `model.safetensors.index.json`). Optional
+  `preprocessor_config.json` (16 kHz sampling, 30 s chunk length) and
+  `generation_config.json` are validated when present. `config.json` must have
+  `model_type = "voxtral"` with `VoxtralForConditionalGeneration` in
+  `architectures` and declare `torch_dtype`/`dtype` `bfloat16`/`bf16`;
+  `params.json` must define a positive `max_position_embeddings` (and valid
+  `vocab_size` when present); `tekken.json` must contain a non-empty `vocab`,
+  `config` object, and 16 kHz audio metadata when present.
+- **`voxtral-realtime` (Voxtral Realtime 4B 2602 and Arabic fine-tune):**
+  required `config.json`, `params.json`, `tekken.json`, and BF16
+  `model.safetensors` or `model.safetensors.index.json` with all shards.
+  Optional `generation_config.json` and `processor_config.json` are validated
+  when present. `config.json` must identify `model_type = "voxtral_realtime"`
+  with `VoxtralRealtimeForConditionalGeneration` in `architectures`, declare
+  BF16 (`dtype` or `torch_dtype`), and include `text_config`/`audio_config`
+  objects (positive `vocab_size` when declared). `params.json` must define a
+  positive `vocab_size` and `model_max_length` (or `max_model_length`);
+  `tekken.json` must have non-empty `vocab`, a `config` object, an `audio`
+  object with `sampling_rate = 16000`, and consistent encoding metadata when
+  present (`num_mel_bins = 128`, `hop_length = 160`, `window_size = 400`).
+  `processor_config.json` when present must use
+  `VoxtralRealtimeProcessor` and 16 kHz / 128 mel / hop 160 / window 400.
+- **`hf-generic` (other supported Hugging Face ASR snapshots):**
+  `config.json`, at least one of `tokenizer.json`, `tokenizer_config.json`,
+  `processor_config.json`, or `preprocessor_config.json`, and
+  `safetensors` weights in BF16, F16, or F32. Supported architectures are
+  listed in `docs/worker-transformers5.md`; custom `auto_map` code is rejected
+  unless explicitly opted in with `adapter_options.trust_local_code = true`
+  and the local Python files are present inside the snapshot directory.
+
+**BF16 only:** the production baseline uses BF16 snapshots. GGUF, FP8-only,
+INT8/quantized, or FP16-only conversions are not supported for
+`fihria`/`moulsot`/`voxtral-vllm`/`voxtral-realtime` (the only allowed non-BF16
+tensor in `voxtral-vllm` is the documented F32 audio positional embedding
+exception). Do not rely on runtime downloads: the images set
+`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, and `local_files_only=True`.
+Snapshots and their files must be readable by container UID `10001` (`a+rX` or
+owned by `10001`). If a snapshot must live outside `/models`, add the same
+absolute read-only bind mount to both `gateway` and `supervisor` in
+`compose.yaml`; paths in the manifest are host absolute paths and must match
+inside the containers.
+
+## 4. Prepare configs, secrets, manifest, and state on the target
+
+```sh
+cd /opt/asr-offline-bundle
+sudo cp config/gateway.example.toml config/gateway.toml
+sudo cp config/supervisor.example.toml config/supervisor.toml
+sudo cp config/models.example.toml config/models.toml
+sudo cp config/secrets.example.toml config/secrets.toml
+sudo chown 10001:10001 config/secrets.toml
+sudo chmod 600 config/secrets.toml
+```
+
+The example manifest contains disabled templates for `fake-echo`,
+`fihria-asr-0.6b`, `fihria-asr-1.7b`, `moulsot-0.3`, `voxtral-mini-3b`,
+`voxtral-small-24b`, `voxtral-realtime-4b`, and `voxtral-realtime-4b-arabic`.
+Disabled templates ignore path/snapshot requirements so the file loads before
+weights are copied. To enable a model, edit `config/models.toml`:
+
+```toml
+[[models]]
+id = "fihria-asr-0.6b"
+enabled = true                  # was false
+adapter = "fihria"
+path = "/models/fihria-asr-0.6b" # absolute host/container path to the snapshot
+gpu_ids = [0]                   # GPU index(es) visible via nvidia-smi
+gpu_memory_utilization = 0.15   # fractional GPU reservation on each listed GPU
+tensor_parallel_size = 1        # must equal len(gpu_ids) when gpu_ids is set
+# ...remaining template fields...
+```
+
+GPU placement and reservations:
+
+- `gpu_ids = [0]` places a model on GPU 0; `[1]` on GPU 1; `[0, 1]` spans both
+  GPUs and requires `tensor_parallel_size = 2`.
+- The supervisor requests exactly those GPU IDs through Docker
+  `DeviceRequests` (driver `nvidia`) and restricts `NVIDIA_VISIBLE_DEVICES`.
+- `gpu_memory_utilization` is a fraction of each listed GPU's memory reserved
+  for that enabled model (passed to PyTorch per-process memory fraction for
+  Python workers and vLLM `--gpu-memory-utilization`). Per-GPU reservations
+  across all enabled models must sum to at most `1.0`; the shared validator
+  fails otherwise unless `allow_gpu_oversubscription = true`, which turns the
+  error into a startup/preflight warning. Leave headroom for CUDA context and
+  activations.
+- Examples: on GPU 0, `fihria-asr-0.6b` (0.15) + `fihria-asr-1.7b` (0.20) +
+  `moulsot-0.3` (0.20) + `voxtral-mini-3b` (0.25) = 0.80. Voxtral Small 24B
+  fits on one H200 with `gpu_ids = [0]`, `tensor_parallel_size = 1`, and
+  roughly 0.55–0.70; to span both GPUs use `gpu_ids = [0, 1]`,
+  `tensor_parallel_size = 2`, and lower per-GPU utilization (for example
+  0.35–0.45 each). Distribute models across GPU 0/1 to use both cards.
+- `preload = true` starts the worker when the supervisor starts and keeps it
+  warm (not idle-unloaded); `preload = false` starts it lazily on first request
+  and unloads it after `idle_ttl_seconds` (default 900) with no active leases.
+  Keep `idle_ttl_seconds` and `chunk_max_seconds` aligned with worker memory and
+  context limits.
+- Keep `[docker.images]` in `config/supervisor.toml` pinned to the bundled
+  worker image tags: `fihria`/`moulsot` → `asr/worker-qwen-hf:0.1.0`,
+  `voxtral-vllm` → `asr/worker-vllm:0.35.0`, `voxtral-realtime`/`hf-generic`
+  → `asr/worker-transformers5:0.1.0`. The fake adapter's image is not in the
+  production bundle; do not enable `fake-echo` on the air-gapped target.
+
+Secrets and API keys (`config/secrets.toml`):
+
+- Generate independent high-entropy values (for example 48-byte URL-safe tokens)
+  for every `[api].keys[].key`, `[worker].internal_token`, and optional
+  `[admin].key`; never reuse the example placeholder values. Preflight rejects
+  `replace-me...` placeholders, duplicate labels/values, empty keys/tokens, and
+  unknown `allowed_models` references.
+- `[api].keys` entries require a non-empty `label`, `key`, optional
+  `allowed_models` (model IDs/aliases), and optional `rate_limit_per_minute`
+  (default 60). Labels appear in logs/metrics and errors; key values do not.
+- The optional `[admin]` key enables `/v1/admin/*`; keep it disabled if no admin
+  access is needed. `[worker].internal_token` protects supervisor/worker
+  internal calls and must be identical for every service (the shared secrets
+  file is mounted read-only into gateway and supervisor; the supervisor passes
+  it to workers as an environment variable).
+- The secrets file is bind-mounted read-only and never baked into images. On
+  the host it must be owned by UID `10001` (the gateway user) and mode `0600`,
+  with no group/world permissions. If the gateway cannot read it, startup and
+  preflight fail with the exact `chown`/`chmod` commands.
+
+Prepare the shared state directory (owned by gateway UID `10001`, writable by
+the gateway and read-only for supervisor/workers):
+
+```sh
+sudo install -d -o 10001 -g 10001 -m 0750 /var/lib/asr
+sudo install -d -m 0755 /models
+sudo chown -R 10001:10001 /var/lib/asr   # only if fixing old state ownership
+```
+
+`scripts/start_stack.py` also creates the configured `[state]` directory and
+checks ownership/mode; if it cannot apply a needed change without root it tells
+you the exact `sudo install`/`chown`/`chmod` command to run. If you change the
+`[state] directory` from `/var/lib/asr`, update the gateway/supervisor state
+bind mounts in `compose.yaml` (and the supervisor/worker host path contract)
+to use the same absolute path.
+
+## 5. Preflight, load images, and start the stack
+
+Run preflight first. It is read-only (no host modification; only an ephemeral
+local port-bind availability check) and reports one actionable line per check,
+exiting non-zero if any check fails:
+
+```sh
+python3 scripts/preflight.py --bundle-dir /opt/asr-offline-bundle
+```
+
+Checks performed:
+
+- Ubuntu host (`/etc/os-release` `ID=ubuntu`).
+- NVIDIA driver active version >= R580 and reported CUDA 13.x baseline.
+- Docker Engine reachable and Compose v2 plugin available.
+- NVIDIA Container Toolkit CLI and `nvidia` runtime registered in Docker
+  (`docker info` `Runtimes`).
+- Visible NVIDIA GPU count >= expected (default 2; change with
+  `--expected-gpus N` when a host intentionally has fewer/more GPUs).
+- Free disk space on the shared state path and Docker root directory (default
+  minimum 50 GiB; change with `--min-free-disk-gb N`).
+- TCP bindability of the public API port on `0.0.0.0` and ops port on
+  `127.0.0.1` (defaults 8080/9090 from gateway config).
+- Gateway/supervisor config parsing and shared state directory consistency.
+- Model manifest validation through the shared pure-stdlib validator
+  (`asr_gateway.manifest`): known adapters/fields, enabled model absolute
+  snapshot directories with required adapter files, GPU layout/tensor
+  parallelism, and per-GPU reservation totals (with oversubscription warning
+  when explicitly allowed). Disabled templates are ignored.
+- Enabled models' adapter image allowlist entries are pinned and present in the
+  bundle.
+- `config/secrets.toml` presence, regular-file ownership UID `10001`, mode with
+  no group/world access, and valid non-placeholder keys/tokens and model
+  references.
+
+Useful preflight options:
+
+- `--manifest PATH` — validate a manifest outside `<bundle>/config/models.toml`.
+- `--expected-gpus N` — expected minimum visible GPU count.
+- `--min-free-disk-gb N` — disk threshold.
+- `--expected-secrets-uid UID` — expected secrets owner (default `10001`).
+- `--dry-run` — simulate a healthy Ubuntu/Docker/R580/GPU/runtime host and
+  permissions, while still reading the real bundle configs, manifest, enabled
+  snapshot files, and secrets content. This lets you exercise config/manifest/
+  placeholder validation on a connected build machine without Docker or a GPU.
+  It does not replace the real preflight on the target.
+
+Load all verified image tarballs (checksums are re-verified first, then each
+archive is loaded with `docker load` and its expected tag confirmed):
+
+```sh
+sudo python3 scripts/load_images.py --bundle-dir /opt/asr-offline-bundle
+# or, if your operator user is in the docker group:
+python3 scripts/load_images.py --bundle-dir /opt/asr-offline-bundle
+```
+
+`load_images.py --verify-only` checks layout/checksums without Docker;
+`--dry-run` verifies and prints the `docker load` commands without loading.
+
+Start only gateway and supervisor through Compose, prepare the state directory,
+and wait for gateway readiness:
+
+```sh
+sudo python3 scripts/start_stack.py --bundle-dir /opt/asr-offline-bundle
+```
+
+`start_stack.py` verifies the gateway/supervisor images are loaded, runs:
+
+```sh
+docker compose --project-directory /opt/asr-offline-bundle \
+  -f /opt/asr-offline-bundle/compose.yaml \
+  up -d --no-build gateway supervisor
+```
+
+and then polls `http://127.0.0.1:9090/readyz` until HTTP 200 (default timeout
+300 s; `--timeout`/`--poll-interval`/`--ops-url` override). Readiness includes
+the gateway state directory, SQLite job database, model manifest reload, and
+supervisor control-plane readiness. Compose `pull_policy: never` ensures no
+registry access is attempted. On success it prints the API/ops URLs and next
+status/log commands.
+
+Check status and logs:
+
+```sh
+python3 scripts/status_stack.py --bundle-dir /opt/asr-offline-bundle
+python3 scripts/logs_stack.py --bundle-dir /opt/asr-offline-bundle --tail 200
+python3 scripts/logs_stack.py --bundle-dir /opt/asr-offline-bundle --follow
+```
+
+Equivalent direct Compose commands work too (run from the bundle directory or
+pass `--project-directory` so relative `./config/...` mounts resolve):
+
+```sh
+docker compose --project-directory /opt/asr-offline-bundle \
+  -f /opt/asr-offline-bundle/compose.yaml ps --all
+docker compose --project-directory /opt/asr-offline-bundle \
+  -f /opt/asr-offline-bundle/compose.yaml logs --tail 200 --no-color gateway supervisor
+docker compose --project-directory /opt/asr-offline-bundle \
+  -f /opt/asr-offline-bundle/compose.yaml up -d --no-build gateway supervisor
+docker compose --project-directory /opt/asr-offline-bundle \
+  -f /opt/asr-offline-bundle/compose.yaml down --timeout 30
+```
+
+Stop gracefully with:
+
+```sh
+sudo python3 scripts/stop_stack.py --bundle-dir /opt/asr-offline-bundle
+```
+
+This runs `docker compose ... down --timeout 30`. Gateway and supervisor stop,
+and the supervisor's graceful shutdown removes its managed worker containers.
+Shared state under `/var/lib/asr`, configs, secrets, model snapshots, and
+loaded images are preserved. Direct `docker compose down` writes the same
+result.
+
+Restart after a host reboot: enable Docker at boot (`sudo systemctl enable
+--now docker`). The Compose services use `restart: unless-stopped`, so Docker
+restarts gateway and supervisor after a reboot; supervisor startup reaps orphan
+managed workers for the stack and recreates preload/lazy workers as needed.
+Verify with `scripts/status_stack.py` after reboot. If the stack was explicitly
+stopped with `stop_stack.py` (`docker compose down` removes the containers),
+start it again with `scripts/start_stack.py`.
+
+## 6. Logs, metrics, admin API, retention, and backups
+
+### Logs
+
+Gateway, supervisor, and workers emit structured JSON lines on stdout with
+timestamps, levels, `component`, `request_id`, `model_id`, `job_id`,
+`worker_id`, status codes, durations, and error codes where applicable. API key
+labels (not values), internal tokens, audio bytes, and transcripts are not
+logged.
+
+- Stack logs: `scripts/logs_stack.py --bundle-dir <bundle> --tail 200`
+  (`--follow`, `--since 30m`, `--timestamps`, optional service names
+  `gateway`/`supervisor`).
+- Direct Compose logs: `docker compose --project-directory <bundle> -f
+  <bundle>/compose.yaml logs --tail 200 --no-color gateway supervisor`.
+- Managed worker logs are not Compose services (workers are created by the
+  supervisor). List and inspect them by labels:
+
+  ```sh
+  docker ps --filter label=asr.managed=true --filter label=asr.stack=stt-server
+  docker logs --tail 200 <worker-container>
+  ```
+
+- Request-triggered worker acceptance / lifecycle verification with a running
+  stack and real weights: `scripts/verify_docker_stack.py --api-key ... --model
+  ... --audio ...` (see `docs/supervisor.md`) and `scripts/check_worker_*.py`
+  for per-worker GPU acceptance checks.
+
+### Ops probes and metrics
+
+The ops listener is published only on host `127.0.0.1:9090`:
+
+```sh
+curl -s http://127.0.0.1:9090/healthz   # gateway liveness
+curl -s http://127.0.0.1:9090/readyz    # state, SQLite DB, manifest, supervisor
+curl -s http://127.0.0.1:9090/metrics   # Prometheus text format
+```
+
+`/readyz` returns `503` with `status: degraded` and per-check details when any
+dependency is unhealthy; Compose gateway/supervisor healthchecks use `/readyz`.
+`/metrics` exposes HTTP request counts/latency by endpoint/model/status, queue
+depth and in-flight calls, async job counts, worker states, cold starts and
+durations, processed chunks, retries, and failures with bounded labels (never
+API keys or request/job IDs). Scrape it from localhost or forward it through
+your approved monitoring path; do not expose the ops port publicly.
+
+### Admin API
+
+Admin routes are served on the public gateway listener under `/v1/admin` and
+require the optional `[admin]` key from `config/secrets.toml` as
+`Authorization: Bearer <admin-key>`. If no admin key is configured, admin
+routes return `404`; regular API keys receive `403`; invalid/missing admin
+credentials receive `401`.
+
+```sh
+export ASR_ADMIN_KEY='...from secrets.toml...'
+curl -s -H "Authorization: Bearer $ASR_ADMIN_KEY" \
+  http://127.0.0.1:8080/v1/admin/models
+curl -s -H "Authorization: Bearer $ASR_ADMIN_KEY" \
+  http://127.0.0.1:8080/v1/admin/jobs
+curl -s -H "Authorization: Bearer $ASR_ADMIN_KEY" \
+  http://127.0.0.1:8080/v1/admin/errors
+curl -s -X POST -H "Authorization: Bearer $ASR_ADMIN_KEY" \
+  http://127.0.0.1:8080/v1/admin/models/voxtral-mini-3b/preload
+curl -s -X POST -H "Authorization: Bearer $ASR_ADMIN_KEY" \
+  http://127.0.0.1:8080/v1/admin/models/voxtral-mini-3b/unload
+```
+
+Admin endpoints include model/worker state (`/v1/admin/models`, aliases
+`/workers`/`/state`), single-model status, idempotent preload/unload, paginated
+job listing, and recent errors. Preload/unload return `503` with `Retry-After`
+when the supervisor is unavailable or startup fails. See `docs/supervisor.md`
+for the full table and per-worker endpoints.
+
+### Retention
+
+Async job retention is configured in `config/gateway.toml`:
+
+- `[jobs].retention_seconds` (default `604800`, 7 days): terminal job metadata
+  and transcripts are eligible for deletion after this period.
+- `[jobs].cleanup_interval_seconds` (default `60`): how often cleanup runs.
+- `[jobs].max_queued_jobs_per_model` (default `100`): queue backpressure limit.
+- `[limits].max_duration_seconds` (default `7200`, 2 hours), and sync limits
+  `sync_max_duration_seconds`/`sync_max_wait_seconds` control request resource
+  bounds.
+
+Terminal job work directories under `/var/lib/asr/jobs` and request temp audio
+under `/var/lib/asr/requests` are removed by gateway cleanup; the SQLite job
+store (`/var/lib/asr/jobs.sqlite3`) retains terminal metadata until
+`retention_seconds`. Tune retention to balance transcript history against state
+disk usage, and monitor free space on the state filesystem.
+
+### Backups of state and secrets
+
+Back up configuration, secrets, and the shared state directory. Model weights
+and loaded Docker images can be recreated/re-copied from their sources and do
+not belong in the small state backup; keep the offline bundle archive for
+disaster recovery. Secrets should be stored separately from state, encrypted at
+rest, and access-restricted.
+
+For a consistent state backup, stop the stack first (recommended):
+
+```sh
+sudo python3 scripts/stop_stack.py --bundle-dir /opt/asr-offline-bundle
+sudo install -d -m 0700 /backup/asr
+sudo tar -C /var/lib/asr -czf /backup/asr/state-$(date +%F).tar.gz .
+sudo cp config/gateway.toml config/supervisor.toml config/models.toml \
+  config/secrets.toml /backup/asr/
+sudo chmod 600 /backup/asr/secrets.toml
+sudo python3 scripts/start_stack.py --bundle-dir /opt/asr-offline-bundle
+```
+
+For low-downtime backups, use SQLite's online backup for
+`/var/lib/asr/jobs.sqlite3` and copy `/var/lib/asr/jobs`/`requests` while
+coordinating with workload, or pause requests; offline backup above is
+simplest and safest. Restore by stopping the stack, extracting state with
+ownership `10001:10001` and mode `0750` (`sudo chown -R 10001:10001
+/var/lib/asr`), restoring `config/*.toml` (secrets `chown 10001:10001`, `chmod
+600`), running `scripts/verify_bundle.py` if the bundle is new, and starting
+with `scripts/start_stack.py`. Verify `/readyz` and a test inference after
+restore. Rotate API/admin/internal keys after any suspected secrets exposure by
+editing `config/secrets.toml` (maintain `0600`/UID `10001`) and restarting the
+stack so gateway, supervisor, and newly created workers pick up the new
+internal token; existing clients need the new API keys.
+
+## 7. Troubleshooting
+
+| Symptom | Action |
+| --- | --- |
+| `[FAIL] Ubuntu host` | Target must be Ubuntu (`/etc/os-release` `ID=ubuntu`). Use the supported Ubuntu host baseline. |
+| `[FAIL] NVIDIA driver/CUDA` | Install/upgrade NVIDIA driver to R580+ with CUDA 13.x baseline, verify `nvidia-smi`, or rebuild worker images with alternate pins on the connected machine (section 1.1). Preflight intentionally fails older drivers by default. |
+| `[FAIL] Visible NVIDIA GPUs` | Check `nvidia-smi` on the host, GPU exposure/BIOS/seat assignment, and `--expected-gpus`. For fewer than two GPUs reduce the expected count deliberately. |
+| `[FAIL] Docker Engine` (command not found vs daemon unreachable) | Install Docker Engine or start `docker` (`sudo systemctl enable --now docker`); ensure the operator is in the `docker` group or run with sudo; verify `docker version`. |
+| `[FAIL] Docker Compose plugin` | Install `docker-compose-plugin` and verify `docker compose version` (v2 plugin, not legacy `docker-compose`). |
+| `[FAIL] NVIDIA Container Toolkit/runtime` | Install `nvidia-container-toolkit`, run `sudo nvidia-ctk runtime configure --runtime=docker`, restart Docker, and verify `docker info --format '{{json .Runtimes}}'` lists `nvidia`. |
+| `[FAIL] Free disk space` | Run `docker system df`, remove unused images/containers/old state/backups, or adjust `--min-free-disk-gb` only if the host genuinely has enough space for images and retention. |
+| Port bind failure (`8080`/`9090`) | Identify the listener with `sudo ss -ltnp 'sport = :8080'` (and `:9090`); stop the old stack/process or update `config/gateway.toml` `[server]`/`[ops]` ports together with the Compose port mappings. |
+| `[FAIL] Gateway/Supervisor configuration` | Re-copy examples if needed; keep `[state] directory` absolute and identical in both configs (default `/var/lib/asr`) and required `[manifest]` tables present. |
+| `[FAIL] Model manifest` | Shared validator error names the field/model: enabled paths must be absolute readable directories with required adapter snapshot files, `tensor_parallel_size` must equal `len(gpu_ids)`, and per-GPU reservations must be <= 1.0 unless `allow_gpu_oversubscription = true`. Disabled templates are ignored. |
+| `[FAIL] Supervisor worker image allowlist` | Keep `[docker.images]` pinned to bundled tags and do not enable an adapter without a bundled image (for example `fake`). Rebuild the bundle if you change pins. |
+| `[FAIL] Secrets file` | Copy `config/secrets.example.toml` if missing, replace every placeholder with independent `secrets.token_urlsafe(48)` values, `sudo chown 10001:10001 config/secrets.toml`, `sudo chmod 600 config/secrets.toml`; fix duplicate keys or unknown `allowed_models` references. |
+| `invalid_snapshot` in worker logs / `/readyz` 503 | Snapshot is incomplete, wrong format, unreadable, or not BF16. Compare required files per adapter (section 3), ensure all safetensors shards/index exist, configs declare BF16, and UID `10001` can read/traverse the snapshot. Re-run preflight, fix, and let supervisor recreate the worker or restart the stack. |
+| Gateway `/readyz` 503 with `control_plane` degraded | Supervisor is unhealthy or a preloaded worker failed. Run `scripts/status_stack.py`, `scripts/logs_stack.py --tail 200`, inspect `docker ps --filter label=asr.managed=true`, and check worker logs/snapshot files. Lazy models do not prevent readiness until requested. |
+| `required gateway/supervisor images are not loaded` | Run `scripts/load_images.py --bundle-dir <bundle>` (or `--verify-only` first). Compose uses `pull_policy: never` and will not download images. |
+| `docker compose up` fails offline | Run `scripts/verify_bundle.py --bundle-dir <bundle> --allow-operator-configs` to confirm images/checksums while ignoring target config overlays; confirm `compose.yaml` has `pull_policy: never`, check `docker compose ... ps/logs`, and ensure the state directory is writable by UID `10001` (`sudo chown -R 10001:10001 /var/lib/asr`). |
+| `bundle verification failed: files not listed in SHA256SUMS` | Run verification before adding configs, or pass `--allow-operator-configs` after copying `config/*.toml` (only those four overlays are ignored; remove any other extra files such as stray `__pycache__` or model snapshots from the bundle directory). |
+| State permission/disk errors | Ensure `/var/lib/asr` is owned `10001:10001`, mode `0750`, and the filesystem has free space; gateway creates `jobs.sqlite3`, `jobs/`, and `requests/` there. Never make state world-writable. |
+| API `401` / `403` / `404` | Verify the client sends `Authorization: Bearer <api-key>` from `[api].keys`; restricted keys must include the model in `allowed_models`; admin routes need `[admin]` key (otherwise `404`); disabled/unknown model IDs return not found. Check `scripts/logs_stack.py` for the request ID and structured error code. |
+| Stack unhealthy after reboot | Ensure Docker service is enabled at boot and containers use `restart: unless-stopped`; check `docker ps`, `scripts/status_stack.py`, and `scripts/logs_stack.py --tail 200`. If the stack was explicitly stopped/down before reboot, start it with `scripts/start_stack.py`. |
+| Worker logs needed | `docker ps --filter label=asr.managed=true --filter label=asr.stack=stt-server`, then `docker logs --tail 200 <container>`; workers publish no host ports and use `asr_internal`. |
+
+## 8. Release checks
+
+The default test suite (`uv run pytest`, `uv run mypy`, `uv run ruff check .`)
+runs script syntax/unit checks and dry-run/preflight/stack tests with fake
+probes and fake runners; it requires no Docker daemon, GPU, or network.
+
+A real release additionally requires the following documented release checks
+on the respective machines:
+
+1. **Connected Linux build host:** run
+   `python3 scripts/build_offline_bundle.py --output dist/asr-offline-bundle
+   --archive dist/asr-offline-bundle.tar.gz`, confirm all five images build,
+   `scripts/verify_bundle.py --bundle-dir dist/asr-offline-bundle --archive
+   dist/asr-offline-bundle.tar.gz` passes, and confirm the archive contains no
+   weights/secrets/state.
+2. **Air-gapped Ubuntu target with NVIDIA container runtime and real GPUs:**
+   extract the archive, place approved snapshots under `/models`, prepare
+   configs/secrets/state, and run `scripts/preflight.py`,
+   `scripts/load_images.py`, `scripts/start_stack.py`,
+   `scripts/status_stack.py`, and `scripts/verify_docker_stack.py` (plus the
+   applicable `scripts/check_worker_*.py` real-GPU acceptance checks) with the
+   NVIDIA runtime available. Confirm the gateway and supervisor recover after a
+   host reboot and that `/readyz` is HTTP 200 without internet access.

@@ -87,3 +87,16 @@ host `/models` and `/var/lib/asr` directories, build the desired worker image wi
 See `docs/supervisor.md` for lifecycle settings, API and readiness behavior, structured logging,
 and the Docker-host verification script `scripts/verify_docker_stack.py` that demonstrates
 request-triggered worker creation, health, transcription, and idle removal.
+
+## Offline deployment
+
+For the air-gapped Ubuntu target, `compose.prod.yaml` is the image-only production Compose
+definition (no build directives, `pull_policy: never`). `scripts/build_offline_bundle.py` builds
+the pinned gateway, supervisor, and three worker images on a connected Linux host and assembles a
+verified offline bundle with compressed image tarballs, `compose.yaml`, example configs, scripts,
+docs, and SHA-256 checksums. On the target, `scripts/preflight.py --dry-run` or the real preflight
+validates the host, then `scripts/load_images.py`, `scripts/start_stack.py`, `scripts/status_stack.py`,
+`scripts/logs_stack.py`, and `scripts/stop_stack.py` manage the stack. See
+`docs/deployment.md` for the complete bundle transfer, offline Hugging Face snapshot preparation
+(including Voxtral `params.json`/`tekken.json` and BF16-only baseline), secrets, GPU placement and
+reservations, backups, retention, metrics/admin API, troubleshooting, and release checks.

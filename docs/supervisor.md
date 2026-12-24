@@ -21,6 +21,10 @@ Files:
 
 - `compose.yaml` — gateway + supervisor only, restart policies, healthchecks,
   public API and localhost ops ports, read-only config/secret/model mounts.
+- `compose.prod.yaml` — production image-only Compose definition (`pull_policy:
+  never`, no build directives) copied into the offline bundle as `compose.yaml`;
+  see `docs/deployment.md` for bundle build, target preflight, image loading,
+  and start/stop/status/logs scripts (and direct Compose equivalents).
 - `docker/gateway.Dockerfile` — Python 3.12, FastAPI/Uvicorn/ONNX Runtime,
   ffmpeg, bundled Silero VAD, no Docker socket, non-root `gateway` user.
 - `docker/supervisor.Dockerfile` — Python 3.12 control plane, no model

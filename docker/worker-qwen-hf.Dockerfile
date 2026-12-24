@@ -21,11 +21,13 @@ RUN apt-get update \
 
 # CUDA 13.x PyTorch wheels are self-contained; the host NVIDIA driver is injected
 # at runtime by the NVIDIA Container Toolkit. vLLM is intentionally never installed.
-RUN python -m pip install --no-cache-dir --upgrade pip setuptools wheel \
-    && python -m pip install --no-cache-dir \
+COPY docker/lockfiles/worker-qwen-hf.txt /tmp/constraints.txt
+RUN python -m pip install --no-cache-dir --upgrade -c /tmp/constraints.txt \
+        "pip==26.3.1" "setuptools==84.2.1" "wheel==0.48.0" \
+    && python -m pip install --no-cache-dir -c /tmp/constraints.txt \
         --extra-index-url https://download.pytorch.org/whl/cu130 \
         "torch==2.9.1+cu130" \
-    && python -m pip install --no-cache-dir \
+    && python -m pip install --no-cache-dir -c /tmp/constraints.txt \
         "qwen-asr==0.0.6" \
         "transformers==4.57.6" \
         "fastapi==0.168.4" \
@@ -52,6 +54,8 @@ RUN python -c "from importlib.metadata import version; from importlib.util impor
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin worker \
     && mkdir -p /models /var/lib/asr \
     && chown worker:worker /models /var/lib/asr
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD python -c "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:9002/health', headers={'Authorization': 'Bearer ' + os.environ.get('ASR_WORKER_INTERNAL_TOKEN', '')}); urllib.request.urlopen(req, timeout=2)"
 
 USER worker
 EXPOSE 9002

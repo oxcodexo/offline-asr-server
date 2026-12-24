@@ -1,29 +1,24 @@
 """Model manifest loading and validation.
 
 The validator in this module is shared by the gateway, the supervisor, and the
-target-host preflight script.
+target-host preflight script. It intentionally depends only on the Python
+standard library so the offline preflight bundle can carry it without the
+gateway's third-party runtime dependencies.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-
-from pydantic import (
-    AnyHttpUrl,
-    BaseModel,
-    ConfigDict,
-    Field,
-    ValidationError,
-    field_validator,
-)
+from urllib.parse import urlsplit
 
 from asr_gateway.languages import canonicalize_languages
-from asr_gateway.toml_io import TomlFileError, format_validation_errors, read_toml
+from asr_gateway.toml_io import TomlFileError, read_toml
 
 logger = logging.getLogger("asr_gateway.manifest")
 
@@ -88,64 +83,113 @@ ADAPTERS: dict[str, AdapterSpec] = {
     ),
 }
 
+_MODEL_FIELDS = frozenset(
+    {
+        "id",
+        "enabled",
+        "aliases",
+        "adapter",
+        "path",
+        "worker_url",
+        "gpu_ids",
+        "gpu_memory_utilization",
+        "tensor_parallel_size",
+        "preload",
+        "idle_ttl_seconds",
+        "chunk_max_seconds",
+        "languages",
+        "capabilities",
+        "worker_concurrency",
+        "adapter_options",
+    }
+)
+_MANIFEST_FIELDS = frozenset({"allow_gpu_oversubscription", "models"})
 
-class ModelEntry(BaseModel):
-    model_config = ConfigDict(extra="forbid")
 
+@dataclass
+class ModelEntry:
     id: str
+    adapter: str
     enabled: bool = False
-    aliases: list[str] = Field(default_factory=list)
-    adapter: str = Field(min_length=1)
+    aliases: list[str] = field(default_factory=list)
     path: Path | None = None
     # Transitional direct worker endpoint used until the supervisor owns routing.
-    worker_url: AnyHttpUrl | None = None
-    gpu_ids: list[int] = Field(default_factory=list)
-    gpu_memory_utilization: float = Field(
-        default=DEFAULT_GPU_MEMORY_UTILIZATION, gt=0, le=1
-    )
-    tensor_parallel_size: int = Field(default=1, ge=1)
+    worker_url: str | None = None
+    gpu_ids: list[int] = field(default_factory=list)
+    gpu_memory_utilization: float = DEFAULT_GPU_MEMORY_UTILIZATION
+    tensor_parallel_size: int = 1
     preload: bool = False
-    idle_ttl_seconds: int = Field(default=DEFAULT_IDLE_TTL_SECONDS, ge=0)
-    chunk_max_seconds: float = Field(default=DEFAULT_CHUNK_MAX_SECONDS, gt=0)
-    languages: list[str] = Field(default_factory=list)
-    capabilities: dict[str, bool] = Field(
+    idle_ttl_seconds: int = DEFAULT_IDLE_TTL_SECONDS
+    chunk_max_seconds: float = DEFAULT_CHUNK_MAX_SECONDS
+    languages: list[str] = field(default_factory=list)
+    capabilities: dict[str, bool] = field(
         default_factory=lambda: dict(DEFAULT_CAPABILITIES)
     )
-    worker_concurrency: int = Field(default=1, ge=1)
-    adapter_options: dict[str, Any] = Field(default_factory=dict)
+    worker_concurrency: int = 1
+    adapter_options: dict[str, Any] = field(default_factory=dict)
 
-    @field_validator("id")
-    @classmethod
-    def validate_id(cls, value: str) -> str:
-        return validate_model_reference(value, label="model id")
-
-    @field_validator("aliases")
-    @classmethod
-    def validate_aliases(cls, values: list[str]) -> list[str]:
-        return [validate_model_reference(value, label="alias") for value in values]
-
-    @field_validator("adapter")
-    @classmethod
-    def validate_adapter(cls, value: str) -> str:
-        if value not in ADAPTERS:
+    def __post_init__(self) -> None:
+        self.id = validate_model_reference(self.id, label="model id")
+        self.aliases = [
+            validate_model_reference(value, label="alias") for value in self.aliases
+        ]
+        if self.adapter not in ADAPTERS:
             known = ", ".join(sorted(ADAPTERS))
-            raise ValueError(f"unknown adapter {value!r}; known adapters: {known}")
-        return value
-
-    @field_validator("languages")
-    @classmethod
-    def validate_languages(cls, values: list[str]) -> list[str]:
-        return canonicalize_languages(values)
-
-    @field_validator("capabilities")
-    @classmethod
-    def validate_capabilities(cls, values: dict[str, bool]) -> dict[str, bool]:
-        unknown = sorted(set(values) - ALLOWED_CAPABILITIES)
+            raise ValueError(
+                f"unknown adapter {self.adapter!r}; known adapters: {known}"
+            )
+        if isinstance(self.path, str):
+            self.path = Path(self.path)
+        if self.worker_url is not None:
+            self.worker_url = _validate_worker_url(self.worker_url)
+        unknown_gpu = [gpu_id for gpu_id in self.gpu_ids if gpu_id < 0]
+        if unknown_gpu:
+            # The cross-field validator reports the indexed negative GPU ID;
+            # keep direct construction from accepting an invalid list.
+            raise ValueError(
+                "gpu_ids entries must be non-negative GPU IDs, "
+                f"got {unknown_gpu[0]}"
+            )
+        self.gpu_memory_utilization = _require_number(
+            self.gpu_memory_utilization, "gpu_memory_utilization"
+        )
+        if not (0.0 < self.gpu_memory_utilization <= 1.0):
+            raise ValueError(
+                "gpu_memory_utilization must be greater than 0 and at most 1, "
+                f"got {self.gpu_memory_utilization}"
+            )
+        self.chunk_max_seconds = _require_number(
+            self.chunk_max_seconds, "chunk_max_seconds"
+        )
+        if self.chunk_max_seconds <= 0.0:
+            raise ValueError(
+                "chunk_max_seconds must be greater than 0, "
+                f"got {self.chunk_max_seconds}"
+            )
+        if self.idle_ttl_seconds < 0:
+            raise ValueError(
+                f"idle_ttl_seconds must be at least 0, got {self.idle_ttl_seconds}"
+            )
+        if self.tensor_parallel_size < 1:
+            raise ValueError(
+                "tensor_parallel_size must be at least 1, "
+                f"got {self.tensor_parallel_size}"
+            )
+        if self.worker_concurrency < 1:
+            raise ValueError(
+                "worker_concurrency must be at least 1, "
+                f"got {self.worker_concurrency}"
+            )
+        self.languages = canonicalize_languages(self.languages)
+        unknown = sorted(set(self.capabilities) - ALLOWED_CAPABILITIES)
         if unknown:
             known = ", ".join(sorted(ALLOWED_CAPABILITIES))
             names = ", ".join(repr(name) for name in unknown)
             raise ValueError(f"unknown capability {names}; known capabilities: {known}")
-        return values
+        if any(not isinstance(value, bool) for value in self.capabilities.values()):
+            raise ValueError("capabilities values must be booleans")
+        if not isinstance(self.adapter_options, dict):
+            raise ValueError("adapter_options must be a table")
 
     @property
     def worker_base_url(self) -> str:
@@ -154,11 +198,14 @@ class ModelEntry(BaseModel):
         return str(self.worker_url).rstrip("/")
 
 
-class Manifest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+@dataclass
+class Manifest:
     allow_gpu_oversubscription: bool = False
-    models: list[ModelEntry] = Field(default_factory=list)
+    models: list[ModelEntry] = field(default_factory=list)
+
+    @classmethod
+    def model_validate(cls, raw: Any) -> Manifest:
+        return _parse_manifest_data(raw)
 
     @property
     def known_references(self) -> frozenset[str]:
@@ -192,6 +239,215 @@ class ModelRegistry:
         return self._by_reference.get(reference)
 
 
+def _require_number(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{field_name} must be finite")
+    return number
+
+
+def _validate_worker_url(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("worker_url must be a string")
+    parsed = urlsplit(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("worker_url must be an absolute http or https URL")
+    return value
+
+
+def _parse_manifest_data(raw: Any) -> Manifest:
+    if not isinstance(raw, dict):
+        raise ManifestError("model manifest root must be a TOML table")
+    unknown_root = sorted(set(raw) - _MANIFEST_FIELDS)
+    if unknown_root:
+        names = ", ".join(repr(name) for name in unknown_root)
+        raise ManifestError(f"unknown field {names}")
+
+    allow_oversubscription = raw.get("allow_gpu_oversubscription", False)
+    if not isinstance(allow_oversubscription, bool):
+        raise ManifestError("allow_gpu_oversubscription: value is not a valid boolean")
+
+    raw_models = raw.get("models", [])
+    if not isinstance(raw_models, list):
+        raise ManifestError("models: value is not a valid list")
+
+    models: list[ModelEntry] = []
+    for index, raw_model in enumerate(raw_models):
+        prefix = f"models.{index}"
+        if not isinstance(raw_model, dict):
+            raise ManifestError(f"{prefix}: value is not a valid table")
+        unknown = sorted(set(raw_model) - _MODEL_FIELDS)
+        if unknown:
+            names = ", ".join(repr(name) for name in unknown)
+            raise ManifestError(f"{prefix}: unknown field {names}")
+        if "id" not in raw_model:
+            raise ManifestError(f"{prefix}.id: Field required")
+        if "adapter" not in raw_model:
+            raise ManifestError(f"{prefix}.adapter: Field required")
+
+        model_id = raw_model["id"]
+        if not isinstance(model_id, str):
+            raise ManifestError(f"{prefix}.id: value is not a valid string")
+        adapter = raw_model["adapter"]
+        if not isinstance(adapter, str) or not adapter:
+            raise ManifestError(f"{prefix}.adapter: value is not a valid string")
+
+        enabled = raw_model.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ManifestError(f"{prefix}.enabled: value is not a valid boolean")
+
+        raw_aliases = raw_model.get("aliases", [])
+        if not isinstance(raw_aliases, list) or any(
+            not isinstance(alias, str) for alias in raw_aliases
+        ):
+            raise ManifestError(f"{prefix}.aliases: value is not a list of strings")
+
+        path_value = raw_model.get("path")
+        path: Path | None
+        if path_value is None:
+            path = None
+        elif isinstance(path_value, str):
+            path = Path(path_value)
+        else:
+            raise ManifestError(f"{prefix}.path: value is not a valid path")
+
+        worker_url_value = raw_model.get("worker_url")
+        try:
+            worker_url = (
+                None
+                if worker_url_value is None
+                else _validate_worker_url(worker_url_value)
+            )
+        except ValueError as exc:
+            raise ManifestError(f"{prefix}.worker_url: {exc}") from None
+
+        raw_gpu_ids = raw_model.get("gpu_ids", [])
+        if not isinstance(raw_gpu_ids, list) or any(
+            isinstance(gpu_id, bool) or not isinstance(gpu_id, int)
+            for gpu_id in raw_gpu_ids
+        ):
+            raise ManifestError(f"{prefix}.gpu_ids: value is not a list of integers")
+
+        try:
+            gpu_utilization = _require_number(
+                raw_model.get(
+                    "gpu_memory_utilization", DEFAULT_GPU_MEMORY_UTILIZATION
+                ),
+                "gpu_memory_utilization",
+            )
+        except ValueError as exc:
+            raise ManifestError(f"{prefix}: {exc}") from None
+        if not (0.0 < gpu_utilization <= 1.0):
+            raise ManifestError(
+                f"{prefix}.gpu_memory_utilization: must be greater than 0 and "
+                f"at most 1, got {gpu_utilization}"
+            )
+
+        try:
+            chunk_max_seconds = _require_number(
+                raw_model.get("chunk_max_seconds", DEFAULT_CHUNK_MAX_SECONDS),
+                "chunk_max_seconds",
+            )
+        except ValueError as exc:
+            raise ManifestError(f"{prefix}: {exc}") from None
+        if chunk_max_seconds <= 0.0:
+            raise ManifestError(
+                f"{prefix}.chunk_max_seconds: must be greater than 0, "
+                f"got {chunk_max_seconds}"
+            )
+
+        tensor_parallel_size = raw_model.get("tensor_parallel_size", 1)
+        if isinstance(tensor_parallel_size, bool) or not isinstance(
+            tensor_parallel_size, int
+        ):
+            raise ManifestError(f"{prefix}.tensor_parallel_size: value is not an integer")
+        if tensor_parallel_size < 1:
+            raise ManifestError(
+                f"{prefix}.tensor_parallel_size: must be at least 1, "
+                f"got {tensor_parallel_size}"
+            )
+
+        preload = raw_model.get("preload", False)
+        if not isinstance(preload, bool):
+            raise ManifestError(f"{prefix}.preload: value is not a valid boolean")
+
+        idle_ttl_seconds = raw_model.get("idle_ttl_seconds", DEFAULT_IDLE_TTL_SECONDS)
+        if isinstance(idle_ttl_seconds, bool) or not isinstance(idle_ttl_seconds, int):
+            raise ManifestError(f"{prefix}.idle_ttl_seconds: value is not an integer")
+        if idle_ttl_seconds < 0:
+            raise ManifestError(
+                f"{prefix}.idle_ttl_seconds: must be at least 0, got {idle_ttl_seconds}"
+            )
+
+        worker_concurrency = raw_model.get("worker_concurrency", 1)
+        if isinstance(worker_concurrency, bool) or not isinstance(
+            worker_concurrency, int
+        ):
+            raise ManifestError(f"{prefix}.worker_concurrency: value is not an integer")
+        if worker_concurrency < 1:
+            raise ManifestError(
+                f"{prefix}.worker_concurrency: must be at least 1, "
+                f"got {worker_concurrency}"
+            )
+
+        raw_languages = raw_model.get("languages", [])
+        if not isinstance(raw_languages, list) or any(
+            not isinstance(language, str) for language in raw_languages
+        ):
+            raise ManifestError(f"{prefix}.languages: value is not a list of strings")
+
+        raw_capabilities = raw_model.get(
+            "capabilities", dict(DEFAULT_CAPABILITIES)
+        )
+        if not isinstance(raw_capabilities, dict) or any(
+            not isinstance(key, str) for key in raw_capabilities
+        ):
+            raise ManifestError(f"{prefix}.capabilities: value is not a table")
+        capabilities: dict[str, bool] = {}
+        for key, value in raw_capabilities.items():
+            if not isinstance(value, bool):
+                raise ManifestError(
+                    f"{prefix}.capabilities.{key}: value is not a valid boolean"
+                )
+            capabilities[key] = value
+
+        adapter_options = raw_model.get("adapter_options", {})
+        if not isinstance(adapter_options, dict) or any(
+            not isinstance(key, str) for key in adapter_options
+        ):
+            raise ManifestError(f"{prefix}.adapter_options: value is not a table")
+
+        try:
+            entry = ModelEntry(
+                id=model_id,
+                adapter=adapter,
+                enabled=enabled,
+                aliases=list(raw_aliases),
+                path=path,
+                worker_url=worker_url,
+                gpu_ids=list(raw_gpu_ids),
+                gpu_memory_utilization=gpu_utilization,
+                tensor_parallel_size=tensor_parallel_size,
+                preload=preload,
+                idle_ttl_seconds=idle_ttl_seconds,
+                chunk_max_seconds=chunk_max_seconds,
+                languages=list(raw_languages),
+                capabilities=capabilities,
+                worker_concurrency=worker_concurrency,
+                adapter_options=dict(adapter_options),
+            )
+        except ValueError as exc:
+            raise ManifestError(f"{prefix}: {exc}") from None
+        models.append(entry)
+
+    return Manifest(
+        allow_gpu_oversubscription=allow_oversubscription,
+        models=models,
+    )
+
+
 def load_manifest(path: Path, *, log_warnings: bool = True) -> Manifest:
     try:
         raw = read_toml(path, "model manifest")
@@ -200,9 +456,9 @@ def load_manifest(path: Path, *, log_warnings: bool = True) -> Manifest:
 
     try:
         manifest = Manifest.model_validate(raw)
-    except ValidationError as exc:
+    except ManifestError as exc:
         raise ManifestError(
-            f"invalid model manifest {path}: {format_validation_errors(exc)}"
+            f"invalid model manifest {path}: {exc}"
         ) from None
 
     if log_warnings:
@@ -214,7 +470,7 @@ def load_manifest(path: Path, *, log_warnings: bool = True) -> Manifest:
 
 
 def validate_model_reference(value: str, *, label: str) -> str:
-    if not MODEL_ID_PATTERN.fullmatch(value):
+    if not isinstance(value, str) or not MODEL_ID_PATTERN.fullmatch(value):
         raise ValueError(
             f"{label} {value!r} must start with a lowercase letter or digit and contain "
             "only lowercase letters, digits, '.', '_' or '-'"

@@ -25,7 +25,8 @@ COPY src ./src
 # The base image targets Python 3.14 while the repository toolchain pins
 # Python 3.12; the worker package is pure Python over already-installed vLLM,
 # FastAPI, Pydantic, Uvicorn, HTTPX, NumPy and multipart dependencies.
-RUN python3 -m pip install --no-cache-dir --upgrade \
+COPY docker/lockfiles/worker-vllm.txt /tmp/constraints.txt
+RUN python3 -m pip install --no-cache-dir --upgrade -c /tmp/constraints.txt \
         "mistral-common[audio]==1.13.1" \
     && python3 -m pip install --no-cache-dir --no-deps \
         --ignore-requires-python . \
@@ -37,6 +38,8 @@ RUN python3 -m pip install --no-cache-dir --upgrade \
 
 RUN mkdir -p /models /var/lib/asr \
     && chown vllm:0 /models /var/lib/asr
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD python3 -c "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:9002/health', headers={'Authorization': 'Bearer ' + os.environ.get('ASR_WORKER_INTERNAL_TOKEN', '')}); urllib.request.urlopen(req, timeout=2)"
 
 USER vllm
 EXPOSE 9002

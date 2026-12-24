@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-
-from pydantic import ValidationError
+from typing import Any
 
 
 class TomlFileError(Exception):
@@ -30,7 +29,7 @@ def read_toml(
     return data
 
 
-def format_validation_errors(exc: ValidationError) -> str:
+def format_validation_errors(exc: Any) -> str:
     parts: list[str] = []
     for error in exc.errors(include_url=False, include_input=False):
         location = ".".join(str(part) for part in error["loc"]) or "<root>"
