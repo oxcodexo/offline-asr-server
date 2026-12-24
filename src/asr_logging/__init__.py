@@ -42,12 +42,17 @@ EXTRA_FIELDS = (
     "error_code",
     "error_type",
     "error",
+    "child",
+    "exit_code",
+    "signal",
+    "pid",
 )
 
 _COMPONENT_PREFIXES = (
     ("asr_gateway", "gateway"),
     ("asr_supervisor", "supervisor"),
     ("asr_worker_qwen_hf", "worker-qwen-hf"),
+    ("asr_worker_vllm", "worker-vllm"),
     ("asr_fake_worker", "worker-fake"),
 )
 _REDACTED = "[REDACTED]"

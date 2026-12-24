@@ -25,6 +25,7 @@ dev = [
 asr-gateway = "asr_gateway.main:main"
 asr-fake-worker = "asr_fake_worker:main"
 asr-worker-qwen-hf = "asr_worker_qwen_hf.main:main"
+asr-worker-vllm = "asr_worker_vllm.main:main"
 asr-supervisor = "asr_supervisor.main:main"
 
 [build-system]
@@ -39,6 +40,7 @@ packages = [
     "src/asr_logging",
     "src/asr_supervisor",
     "src/asr_worker_qwen_hf",
+    "src/asr_worker_vllm",
 ]
 
 [tool.pytest.ini_options]

@@ -65,6 +65,7 @@ cp config/secrets.example.toml config/secrets.toml
 # Build the worker runtime image(s) with tags matching [docker.images] in
 # supervisor.toml, for example:
 docker build -f docker/worker-qwen-hf.Dockerfile -t asr/worker-qwen-hf:0.1.0 .
+docker build -f docker/worker-vllm.Dockerfile -t asr/worker-vllm:0.35.0 .
 
 docker compose up -d --build
 docker compose ps

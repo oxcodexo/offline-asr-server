@@ -26,6 +26,8 @@ OFFLINE_ENVIRONMENT: dict[str, str] = {
     "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
     "HF_DATASETS_OFFLINE": "1",
     "DO_NOT_TRACK": "1",
+    "VLLM_NO_USAGE_STATS": "1",
+    "VLLM_DO_NOT_TRACK": "1",
 }
 
 _SAFE_NAME = re.compile(r"[^a-zA-Z0-9_.-]+")
@@ -68,6 +70,7 @@ def build_worker_container_spec(
         "ASR_WORKER_GPU_IDS": gpu_ids,
         "ASR_WORKER_GPU_MEMORY_UTILIZATION": str(model.gpu_memory_utilization),
         "ASR_WORKER_TENSOR_PARALLEL_SIZE": str(model.tensor_parallel_size),
+        "ASR_WORKER_CHUNK_MAX_SECONDS": str(model.chunk_max_seconds),
         "ASR_WORKER_ADAPTER_OPTIONS": json.dumps(
             model.adapter_options, sort_keys=True, separators=(",", ":")
         ),

@@ -53,6 +53,16 @@ the image from `docker/worker-qwen-hf.Dockerfile`; see `docs/worker-qwen-hf.md` 
 configuration, adapter options, snapshot validation, error handling, and the documented
 real-GPU offline acceptance check using `scripts/check_worker_qwen_hf.py`.
 
+## vLLM GPU worker
+
+`worker-vllm` serves Voxtral Mini 3B 2507 and Voxtral Small 24B 2507 from read-only local
+snapshots using the pinned `vllm/vllm-openai:v0.35.0` image, `mistral-common[audio]`, and a
+loopback-only internal vLLM OpenAI server. Build the image from
+`docker/worker-vllm.Dockerfile`; see `docs/worker-vllm.md` for configuration, vLLM
+argument/audio-limit derivation, snapshot validation, adapter options, bounded chunk
+concurrency, child-process supervision, error handling, GPU sizing guidance, and the documented
+real-GPU offline acceptance check using `scripts/check_worker_vllm.py` for both snapshots.
+
 ## Supervisor and Docker Compose
 
 `compose.yaml` starts only the public gateway and the private supervisor; the supervisor

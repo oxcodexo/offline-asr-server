@@ -86,9 +86,17 @@ capabilities = { segments = true, word_timestamps = false, diarization = false, 
 adapter_options = {}
 
 # --- worker-vllm: Voxtral Mini 3B and Small 24B ---
-# Raise chunk_max_seconds when longer model context is worth coarser segments.
-# For Voxtral Small on one H200 keep gpu_ids = [0]; to span both GPUs use
-# gpu_ids = [0, 1] with tensor_parallel_size = 2 and a lower utilization.
+# Both templates declare the example Voxtral language set and segment output.
+# chunk_max_seconds trades segment granularity against model context
+# and per-chunk latency: 30 gives finer segments and more worker calls; raise
+# it (up to what the snapshot's max_position_embeddings supports) to
+# transcribe longer context per call with fewer, coarser segments.
+# Voxtral Small 24B fits on one H200 with gpu_ids = [0],
+# tensor_parallel_size = 1, and a suitable utilization fraction (start around
+# 0.55-0.70 depending on free memory). To span both GPUs instead, set
+# gpu_ids = [0, 1], tensor_parallel_size = 2, and a lower per-GPU utilization
+# (for example 0.35-0.45) so reservations stay within each GPU's 1.0 budget.
+# Manifest adapter_options may set batch_size and/or max_model_len for vLLM.
 
 [[models]]
 id = "voxtral-mini-3b"

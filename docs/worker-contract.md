@@ -153,3 +153,13 @@ the offline qwen-asr Transformers backend. See
 [`docs/worker-qwen-hf.md`](worker-qwen-hf.md) for the image build,
 configuration, snapshot validation, adapter options, error classification,
 and the real-GPU offline acceptance check.
+
+## vLLM worker
+
+`asr_worker_vllm` implements this contract for Voxtral Mini 3B 2507 and
+Voxtral Small 24B 2507 (`adapter = "voxtral-vllm"`) using a loopback-only
+internal vLLM OpenAI server and the `/v1/audio/transcriptions` endpoint. See
+[`docs/worker-vllm.md`](worker-vllm.md) for the pinned image build, vLLM
+argument/environment derivation, snapshot validation, adapter options,
+bounded concurrency, child-process supervision, error classification, and the
+real-GPU offline acceptance check.

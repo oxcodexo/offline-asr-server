@@ -73,6 +73,7 @@ def test_worker_container_spec_passes_manifest_settings_and_read_only_mounts(
         separators=(",", ":"),
     )
     assert spec.env["ASR_WORKER_BATCH_SIZE"] == "4"
+    assert spec.env["ASR_WORKER_CHUNK_MAX_SECONDS"] == "30.0"
     assert spec.env["ASR_WORKER_HOST"] == "127.0.0.1"
     assert spec.env["ASR_WORKER_PORT"] == "9002"
     assert spec.env["ASR_WORKER_ID"] == "asr-stack-a-fake-echo"
