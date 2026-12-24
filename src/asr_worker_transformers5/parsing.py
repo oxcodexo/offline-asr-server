@@ -24,7 +24,11 @@ SUPPORTED_DTYPES = ("bfloat16", "float16", "float32")
 SUPPORTED_MODEL_TASKS = ("auto", "seq2seq", "ctc")
 SUPPORTED_ATTN_IMPLEMENTATIONS = ("eager", "sdpa", "flash_attention_2")
 SUPPORTED_LANGUAGE_MODES = ("prompt", "none")
-REQUIRED_PROCESSOR_SAMPLING_RATE = 16_000
+SAMPLE_RATE = 16_000
+
+ADAPTER_VOXTRAL_REALTIME = "voxtral-realtime"
+ADAPTER_HF_GENERIC = "hf-generic"
+KNOWN_ADAPTERS = (ADAPTER_VOXTRAL_REALTIME, ADAPTER_HF_GENERIC)
 
 COMMON_MANIFEST_OPTION_KEYS = frozenset(
     {"batch_size", "max_new_tokens", "max_new_tokens_per_second"}
@@ -42,10 +46,10 @@ GENERIC_MANIFEST_OPTION_KEYS = COMMON_MANIFEST_OPTION_KEYS | {
 }
 REQUEST_OPTION_KEYS = COMMON_MANIFEST_OPTION_KEYS
 
-KNOWN_ADAPTERS = ("voxtral-realtime", "hf-generic")
-
 _PROMPT_TOKEN_RE = re.compile(r"<\|[^|>]+\|>")
-_LANG_PREFIX_RE = re.compile(r"^lang:[a-z]{2,3}(?:-[a-z0-9]{2,8})?\b", re.IGNORECASE)
+_LANG_PREFIX_RE = re.compile(
+    r"^lang:[a-z]{2,3}(?:-[a-z0-9]{2,8})*\b", re.IGNORECASE
+)
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
@@ -59,7 +63,7 @@ class ManifestAdapterOptions:
     dtype: str = "bfloat16"
     model_task: str = "auto"
     model_attn_implementation: str | None = None
-    processor_sampling_rate: int = REQUIRED_PROCESSOR_SAMPLING_RATE
+    processor_sampling_rate: int = SAMPLE_RATE
     processor_padding: bool = True
     language_mode: str = "prompt"
     default_language: str | None = None
@@ -145,11 +149,11 @@ def parse_manifest_adapter_options(
         )
     allowed = (
         GENERIC_MANIFEST_OPTION_KEYS
-        if adapter == "hf-generic"
+        if adapter == ADAPTER_HF_GENERIC
         else COMMON_MANIFEST_OPTION_KEYS
     )
     common = _parse_common_manifest(raw, allowed_keys=allowed)
-    if adapter != "hf-generic":
+    if adapter != ADAPTER_HF_GENERIC:
         return ManifestAdapterOptions(**common)
 
     dtype = raw.get("dtype", "bfloat16")
@@ -176,16 +180,11 @@ def parse_manifest_adapter_options(
             f"{known_attn}."
         )
 
-    sampling_rate = raw.get(
-        "processor_sampling_rate", REQUIRED_PROCESSOR_SAMPLING_RATE
-    )
-    if (
-        not _is_int(sampling_rate)
-        or sampling_rate != REQUIRED_PROCESSOR_SAMPLING_RATE
-    ):
+    sampling_rate = raw.get("processor_sampling_rate", SAMPLE_RATE)
+    if not _is_int(sampling_rate) or sampling_rate != SAMPLE_RATE:
         raise InvalidAdapterOptionsError(
             "adapter option 'processor_sampling_rate' must be "
-            f"{REQUIRED_PROCESSOR_SAMPLING_RATE} (normalized worker audio)."
+            f"{SAMPLE_RATE} (normalized worker audio)."
         )
 
     padding = raw.get("processor_padding", True)
@@ -334,6 +333,8 @@ def normalize_transcript_text(text: str) -> str:
 
 
 __all__ = [
+    "ADAPTER_HF_GENERIC",
+    "ADAPTER_VOXTRAL_REALTIME",
     "AdapterOptions",
     "COMMON_MANIFEST_OPTION_KEYS",
     "DEFAULT_MAX_NEW_TOKENS_OVERHEAD",
@@ -347,7 +348,7 @@ __all__ = [
     "MIN_DERIVED_MAX_NEW_TOKENS",
     "ManifestAdapterOptions",
     "REQUEST_OPTION_KEYS",
-    "REQUIRED_PROCESSOR_SAMPLING_RATE",
+    "SAMPLE_RATE",
     "SUPPORTED_ATTN_IMPLEMENTATIONS",
     "SUPPORTED_DTYPES",
     "SUPPORTED_LANGUAGE_MODES",

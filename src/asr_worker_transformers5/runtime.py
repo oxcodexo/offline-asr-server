@@ -10,14 +10,15 @@ from typing import Any, Protocol
 import numpy as np
 from numpy.typing import NDArray
 
-from asr_worker_transformers5.parsing import ManifestAdapterOptions
-from asr_worker_transformers5.snapshot import (
+from asr_worker_transformers5.parsing import (
     ADAPTER_VOXTRAL_REALTIME,
+    SAMPLE_RATE,
+    ManifestAdapterOptions,
+)
+from asr_worker_transformers5.snapshot import (
+    WHISPER_ARCHITECTURE,
     SnapshotInfo,
 )
-
-SAMPLE_RATE = 16_000
-WHISPER_ARCHITECTURE = "WhisperForConditionalGeneration"
 
 OFFLINE_ENV: dict[str, str] = {
     "HF_HUB_OFFLINE": "1",

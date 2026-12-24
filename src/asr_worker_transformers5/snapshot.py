@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from asr_worker_transformers5.errors import SnapshotValidationError
-from asr_worker_transformers5.parsing import ManifestAdapterOptions
-
-ADAPTER_VOXTRAL_REALTIME = "voxtral-realtime"
-ADAPTER_HF_GENERIC = "hf-generic"
+from asr_worker_transformers5.parsing import (
+    ADAPTER_HF_GENERIC,
+    ADAPTER_VOXTRAL_REALTIME,
+    SAMPLE_RATE,
+    ManifestAdapterOptions,
+)
 
 REQUIRED_FILES_BY_ADAPTER: dict[str, tuple[str, ...]] = {
     ADAPTER_VOXTRAL_REALTIME: ("config.json", "params.json", "tekken.json"),
@@ -28,9 +30,11 @@ REQUIRED_ANY_FILES_BY_ADAPTER: dict[str, tuple[str, ...]] = {
     ),
 }
 
+WHISPER_ARCHITECTURE = "WhisperForConditionalGeneration"
+
 # architecture -> (model task, expected model_type values)
 ARCHITECTURE_FAMILIES: dict[str, tuple[str, frozenset[str]]] = {
-    "WhisperForConditionalGeneration": ("seq2seq", frozenset({"whisper"})),
+    WHISPER_ARCHITECTURE: ("seq2seq", frozenset({"whisper"})),
     "Speech2TextForConditionalGeneration": (
         "seq2seq",
         frozenset({"speech_to_text"}),
@@ -48,7 +52,6 @@ MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
 VOXTRAL_REALTIME_MODEL_TYPE = "voxtral_realtime"
 VOXTRAL_REALTIME_ARCHITECTURE = "VoxtralRealtimeForConditionalGeneration"
 VOXTRAL_REALTIME_DTYPE = "bfloat16"
-VOXTRAL_SAMPLE_RATE = 16_000
 GENERIC_WEIGHT_DTYPES = frozenset({"BF16", "F16", "F32"})
 
 KNOWN_GENERIC_JSON_FILES = (
@@ -228,13 +231,14 @@ def _weight_files(
                 raise SnapshotValidationError(
                     "snapshot weight index 'model.safetensors.index.json' is invalid"
                 )
-            shard_names = {
-                value for value in weight_map.values() if isinstance(value, str)
-            }
-            if not shard_names:
+            if not all(
+                isinstance(value, str) and value for value in weight_map.values()
+            ):
                 raise SnapshotValidationError(
-                    "snapshot weight index 'model.safetensors.index.json' has no shards"
+                    "snapshot weight index 'model.safetensors.index.json' has an "
+                    "invalid weight_map; every tensor must map to a shard file name"
                 )
+            shard_names = set(weight_map.values())
             for shard_name in sorted(shard_names):
                 if Path(shard_name).name != shard_name:
                     raise SnapshotValidationError(
@@ -258,9 +262,7 @@ def _weight_files(
     return ordered
 
 
-def _reject_voxtral_auto_map(
-    directory: Path, artifacts: dict[str, dict[str, Any]]
-) -> None:
+def _reject_voxtral_auto_map(artifacts: dict[str, dict[str, Any]]) -> None:
     for name, payload in artifacts.items():
         if "auto_map" in payload:
             raise SnapshotValidationError(
@@ -270,9 +272,7 @@ def _reject_voxtral_auto_map(
             )
 
 
-def _validate_voxtral_processor_config(
-    directory: Path, processor: dict[str, Any]
-) -> None:
+def _validate_voxtral_processor_config(processor: dict[str, Any]) -> None:
     processor_class = processor.get("processor_class")
     if processor_class != "VoxtralRealtimeProcessor":
         raise SnapshotValidationError(
@@ -336,7 +336,7 @@ def _validate_voxtral_tekken(directory: Path) -> dict[str, Any]:
             "snapshot file 'tekken.json' must contain an audio object"
         )
     sampling_rate = audio.get("sampling_rate")
-    if sampling_rate != VOXTRAL_SAMPLE_RATE or isinstance(sampling_rate, bool):
+    if sampling_rate != SAMPLE_RATE or isinstance(sampling_rate, bool):
         raise SnapshotValidationError(
             "snapshot file 'tekken.json' audio.sampling_rate must be 16000"
         )
@@ -360,9 +360,7 @@ def _validate_voxtral_tekken(directory: Path) -> dict[str, Any]:
     return tekken
 
 
-def _validate_voxtral_snapshot(
-    directory: Path, options: ManifestAdapterOptions
-) -> SnapshotInfo:
+def _validate_voxtral_snapshot(directory: Path) -> SnapshotInfo:
     config = _load_json_object(directory, "config.json")
     generation_config: dict[str, Any] | None = None
     processor_config: dict[str, Any] | None = None
@@ -375,7 +373,7 @@ def _validate_voxtral_snapshot(
         artifacts["generation_config.json"] = generation_config
     if processor_config is not None:
         artifacts["processor_config.json"] = processor_config
-    _reject_voxtral_auto_map(directory, artifacts)
+    _reject_voxtral_auto_map(artifacts)
 
     model_type = config.get("model_type")
     architectures = config.get("architectures")
@@ -418,7 +416,7 @@ def _validate_voxtral_snapshot(
     _validate_voxtral_params(directory)
     tekken = _validate_voxtral_tekken(directory)
     if processor_config is not None:
-        _validate_voxtral_processor_config(directory, processor_config)
+        _validate_voxtral_processor_config(processor_config)
 
     weight_files = _weight_files(directory, allowed_dtypes=frozenset({"BF16"}))
 
@@ -504,7 +502,6 @@ def _validate_local_auto_map(
 
 
 def _validate_generic_processor_config(
-    directory: Path,
     artifacts: dict[str, dict[str, Any]],
 ) -> None:
     for name in ("processor_config.json", "preprocessor_config.json"):
@@ -513,7 +510,7 @@ def _validate_generic_processor_config(
             continue
         sampling_rate = payload.get("sampling_rate")
         if sampling_rate is not None and (
-            sampling_rate != VOXTRAL_SAMPLE_RATE
+            sampling_rate != SAMPLE_RATE
             or isinstance(sampling_rate, bool)
         ):
             raise SnapshotValidationError(
@@ -527,7 +524,7 @@ def _validate_generic_processor_config(
                 )
             nested_rate = feature_extractor.get("sampling_rate")
             if nested_rate is not None and (
-                nested_rate != VOXTRAL_SAMPLE_RATE
+                nested_rate != SAMPLE_RATE
                 or isinstance(nested_rate, bool)
             ):
                 raise SnapshotValidationError(
@@ -597,12 +594,6 @@ def _validate_generic_snapshot(
 
     config = artifacts["config.json"]
     architecture, model_task, model_type = _resolve_generic_task(config, options)
-    if not all(
-        isinstance(item, str) for item in config.get("architectures", [])
-    ):
-        raise SnapshotValidationError(
-            "snapshot file 'config.json' architectures must contain strings"
-        )
 
     has_auto_map = any("auto_map" in payload for payload in artifacts.values())
     if has_auto_map and not options.trust_local_code:
@@ -632,7 +623,7 @@ def _validate_generic_snapshot(
     merges_path = directory / "merges.txt"
     if merges_path.is_file() and not _read_bytes(directory, "merges.txt").strip():
         raise SnapshotValidationError("snapshot file 'merges.txt' is empty")
-    _validate_generic_processor_config(directory, artifacts)
+    _validate_generic_processor_config(artifacts)
 
     weight_files = _weight_files(
         directory, allowed_dtypes=GENERIC_WEIGHT_DTYPES
@@ -642,9 +633,7 @@ def _validate_generic_snapshot(
         eos_token_id = _first_int(
             artifacts["generation_config.json"].get("eos_token_id")
         )
-    architectures = tuple(
-        item for item in config["architectures"] if isinstance(item, str)
-    )
+    architectures = tuple(config["architectures"])
     return SnapshotInfo(
         path=directory,
         adapter=ADAPTER_HF_GENERIC,
@@ -685,7 +674,7 @@ def validate_snapshot(
         _read_bytes(resolved, name)
     effective_options = options if options is not None else ManifestAdapterOptions()
     if adapter == ADAPTER_VOXTRAL_REALTIME:
-        return _validate_voxtral_snapshot(resolved, effective_options)
+        return _validate_voxtral_snapshot(resolved)
     return _validate_generic_snapshot(resolved, effective_options)
 
 
@@ -700,5 +689,6 @@ __all__ = [
     "SnapshotInfo",
     "VOXTRAL_REALTIME_ARCHITECTURE",
     "VOXTRAL_REALTIME_MODEL_TYPE",
+    "WHISPER_ARCHITECTURE",
     "validate_snapshot",
 ]

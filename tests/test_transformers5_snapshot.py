@@ -10,12 +10,12 @@ import pytest
 from asr_worker_transformers5.errors import SnapshotValidationError
 from asr_worker_transformers5.parsing import ManifestAdapterOptions
 from asr_worker_transformers5.snapshot import (
+    ARCHITECTURE_FAMILIES,
     REQUIRED_FILES_BY_ADAPTER,
     SUPPORTED_ARCHITECTURES,
     validate_snapshot,
 )
 from tests.transformers5_support import (
-    GENERIC_MODEL_TYPES,
     safetensors_bytes,
     write_generic_snapshot,
     write_local_module,
@@ -270,6 +270,29 @@ def test_direct_voxtral_weights_take_precedence_over_stale_index(
 
 
 @pytest.mark.parametrize(
+    "weight_map",
+    [
+        {"a": 123},
+        {"a": None},
+        {"a": ["model-00001-of-00002.safetensors"]},
+        {"a": ""},
+        {"a": "model-00001-of-00002.safetensors", "b": 7},
+    ],
+)
+def test_sharded_weights_reject_malformed_weight_map_values(
+    tmp_path: Path, weight_map: dict[str, object]
+) -> None:
+    snapshot = write_voxtral_snapshot(tmp_path / "snapshot", sharded=True)
+    (snapshot / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SnapshotValidationError, match="weight_map"):
+        validate_snapshot(snapshot, adapter="voxtral-realtime")
+
+
+@pytest.mark.parametrize(
     ("adapter", "builder"),
     [
         (
@@ -369,13 +392,14 @@ def test_missing_or_non_directory_snapshot_path_fails_clearly(
         validate_snapshot(file_path, adapter="hf-generic")
 
 
-@pytest.mark.parametrize("architecture", sorted(GENERIC_MODEL_TYPES))
+@pytest.mark.parametrize("architecture", sorted(ARCHITECTURE_FAMILIES))
 def test_generic_snapshot_accepts_supported_architectures(
     tmp_path: Path, architecture: str
 ) -> None:
     snapshot = write_generic_snapshot(
         tmp_path / architecture, architecture=architecture
     )
+    expected_task, expected_model_types = ARCHITECTURE_FAMILIES[architecture]
 
     info = validate_snapshot(snapshot, adapter="hf-generic")
 
@@ -383,10 +407,8 @@ def test_generic_snapshot_accepts_supported_architectures(
     assert info.adapter == "hf-generic"
     assert info.required_files == REQUIRED_FILES_BY_ADAPTER["hf-generic"]
     assert info.architectures == (architecture,)
-    assert info.model_type == GENERIC_MODEL_TYPES[architecture]
-    assert info.model_task == (
-        "ctc" if architecture.endswith("ForCTC") else "seq2seq"
-    )
+    assert info.model_type == sorted(expected_model_types)[0]
+    assert info.model_task == expected_task
     assert info.dtype == "bfloat16"
     assert info.eos_token_id == 50_257
     assert info.trust_local_code is False

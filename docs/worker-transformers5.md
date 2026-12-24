@@ -12,12 +12,14 @@ advertised or implemented by this image.
 The image is defined in `docker/worker-transformers5.Dockerfile`:
 
 - Python 3.12 on a pinned `python:3.12-slim-bookworm` base.
-- Pinned `torch==2.9.1+cu130` (CUDA 13.x wheels),
-  `transformers==5.27.1`, `mistral-common[audio]==1.13.1`,
-  `accelerate==1.16.0`, `fastapi==0.168.4`, `pydantic==2.14.4`,
-  `uvicorn[standard]==0.58.0`, and NumPy. The build asserts the exact
-  installed patch versions, imports `VoxtralRealtimeForConditionalGeneration`
-  and the worker app, and verifies that `vllm` is absent.
+- Pinned build tooling (`pip==26.3.1`, `setuptools==84.2.1`,
+  `wheel==0.48.0`) and pinned runtime packages `torch==2.9.1+cu130`
+  (CUDA 13.x wheels), `transformers==5.27.1`,
+  `mistral-common[audio]==1.13.1`, `accelerate==1.16.0`,
+  `fastapi==0.168.4`, `pydantic==2.14.4`, `uvicorn[standard]==0.58.0`, and
+  `numpy==2.3.5`. The build asserts the exact installed versions of every
+  pinned package, imports `VoxtralRealtimeForConditionalGeneration` and the
+  worker app, and verifies that `vllm` is absent.
 - `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`,
   `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`,
   `HF_DATASETS_OFFLINE=1`, and `DO_NOT_TRACK=1` are set in the image and
@@ -152,9 +154,11 @@ components locally:
 - `hf-generic` loads `AutoModelForSpeechSeq2Seq` or `AutoModelForCTC` with the
   validated dtype and, when configured, `attn_implementation`.
 
-Load failures during startup are logged and returned as retryable
-`startup_failed` (`503`). Out-of-range GPU indices and unavailable CUDA fail
-with a clear startup error.
+Load failures during startup, including unavailable CUDA or an out-of-range
+GPU index, abort startup and are logged as `worker.startup.failed` with
+`error_code: "startup_failed"` and `error_type: "worker_error"`. Callers
+receive a sanitized retryable `startup_failed` (`503`) without raw runtime
+exception details.
 
 ## Adapters and chunk handling
 
@@ -266,17 +270,38 @@ The supervisor image map in `config/supervisor.example.toml` binds both
 
 The default test suite mocks the Transformers processor/model boundary and
 uses generated snapshot metadata and WAV fixtures; it needs no GPU, weights,
-or network. To accept a real worker on an offline GPU host, place complete
-local snapshots on the host and normalize a sample WAV to 16 kHz mono 16-bit
-PCM:
+or network. To accept a real worker on an offline GPU host, stage complete
+local snapshots there first. While on a connected staging machine (or before
+disabling network on the worker host), download the local snapshot files with
+the built image and its `huggingface_hub` dependency:
+
+```sh
+mkdir -p /srv/models/voxtral-realtime-4b /srv/models/whisper-tiny
+
+docker run --rm --user 0 \
+  -e HF_HUB_OFFLINE=0 -e TRANSFORMERS_OFFLINE=0 \
+  -v /srv/models/voxtral-realtime-4b:/snapshot \
+  --entrypoint python asr/worker-transformers5:0.1.0 \
+  -c 'from huggingface_hub import snapshot_download; snapshot_download("mistralai/Voxtral-Mini-4B-Realtime-2602", local_dir="/snapshot")'
+
+docker run --rm --user 0 \
+  -e HF_HUB_OFFLINE=0 -e TRANSFORMERS_OFFLINE=0 \
+  -v /srv/models/whisper-tiny:/snapshot \
+  --entrypoint python asr/worker-transformers5:0.1.0 \
+  -c 'from huggingface_hub import snapshot_download; snapshot_download("openai/whisper-tiny", local_dir="/snapshot")'
+```
+
+Populate `/srv/models/voxtral-realtime-4b-arabic` the same way from the Arabic
+fine-tune snapshot. Copy those directories to the offline GPU host if staging
+happened elsewhere. Normalize a sample WAV to 16 kHz mono 16-bit PCM:
 
 ```sh
 ffmpeg -i sample.wav -ar 16000 -ac 1 -c:a pcm_s16le \
   /srv/asr/state/chunk-000.wav
 ```
 
-Start the worker with no network (`--network none`), snapshots and state
-mounted read-only, and the pinned image:
+Start the multilingual Voxtral worker with no network (`--network none`),
+snapshots and state mounted read-only, and the pinned image:
 
 ```sh
 TOKEN='replace-with-internal-token'
@@ -295,9 +320,9 @@ docker run -d --rm --name worker-transformers5 \
   asr/worker-transformers5:0.1.0
 ```
 
-Let startup finish (the check script polls `/health` with
-`--wait-seconds`), then run the acceptance check inside the container so it
-works with `--network none`:
+Let startup finish (the check script polls `/health` with `--wait-seconds`),
+then run the acceptance check inside the container so it works with
+`--network none`:
 
 ```sh
 docker exec worker-transformers5 python3 /scripts/check_worker_transformers5.py \
@@ -312,7 +337,9 @@ docker exec worker-transformers5 python3 /scripts/check_worker_transformers5.py 
 
 The script verifies `/health`, `/capabilities` (`worker: "transformers5"`),
 and one `/transcribe` request, checking `request_id`, `model_id`, and chunk
-ID ordering in the response before printing it.
+ID ordering in the response before printing it. It retries `/health` only for
+cold-start/network failures or retryable health responses, and fails fast on
+auth errors, invalid JSON, or non-object responses.
 
 Repeat with the Arabic fine-tune snapshot:
 
@@ -343,17 +370,44 @@ docker exec worker-transformers5-arabic python3 /scripts/check_worker_transforme
   --wait-seconds 300
 ```
 
-Finally verify one small generic model in the same image, for example a
-compatible local Whisper small/GGML-free Hugging Face snapshot (BF16/F16
-safetensors plus tokenizer and processor config). Set the manifest adapter
-options in JSON (for example `{"dtype":"float16","language_mode":"prompt",
-"default_language":"en","supported_languages":["en"]}`), start the worker
-with `ASR_WORKER_ADAPTER=hf-generic` and
-`ASR_WORKER_ADAPTER_OPTIONS='...'`, mount the snapshot read-only at
-`/models/<model>`, and run the check script with that model ID/path and
-`--language en`. For a CTC snapshot such as Wav2Vec2 or HuBERT, set
-`"model_task":"ctc"` (or `"auto"`), omit Whisper language prompting, and use
-a matching small local snapshot. To exercise local custom code, add audited
-`.py` files under the snapshot, set `"trust_local_code": true` in
-manifest `adapter_options`, and remember that `auto_map` is only honored for
+Finally verify the generic adapter with the staged small Whisper snapshot
+(`openai/whisper-tiny` above) in the same image. Start the worker fully offline
+with `hf-generic` adapter options passed as JSON through
+`ASR_WORKER_ADAPTER_OPTIONS`:
+
+```sh
+docker rm -f worker-transformers5-arabic
+
+docker run -d --rm --name worker-transformers5-whisper \
+  --gpus '"device=0"' \
+  --network none \
+  -e ASR_WORKER_MODEL_ID=whisper-tiny \
+  -e ASR_WORKER_MODEL_PATH=/models/whisper-tiny \
+  -e ASR_WORKER_ADAPTER=hf-generic \
+  -e ASR_WORKER_ADAPTER_OPTIONS='{"dtype":"float16","language_mode":"prompt","default_language":"en","supported_languages":["en"]}' \
+  -e ASR_WORKER_INTERNAL_TOKEN="$TOKEN" \
+  -e ASR_WORKER_GPU_MEMORY_UTILIZATION=0.10 \
+  -v /srv/models/whisper-tiny:/models/whisper-tiny:ro \
+  -v /srv/asr/state:/var/lib/asr:ro \
+  -v "$PWD/scripts:/scripts:ro" \
+  asr/worker-transformers5:0.1.0
+
+docker exec worker-transformers5-whisper python3 /scripts/check_worker_transformers5.py \
+  --base-url http://127.0.0.1:9002 \
+  --token "$TOKEN" \
+  --model-id whisper-tiny \
+  --model-path /models/whisper-tiny \
+  --chunk-path /var/lib/asr/chunk-000.wav \
+  --start 0 --end 5.0 \
+  --language en \
+  --wait-seconds 300
+```
+
+For a CTC snapshot such as a small `Wav2Vec2ForCTC` or `HubertForCTC` local
+checkpoint, stage it the same way, mount it at `/models/<model>`, set
+`ASR_WORKER_ADAPTER=hf-generic` with `"model_task":"auto"` (or `"ctc"`) in
+`ASR_WORKER_ADAPTER_OPTIONS`, and run the check script with that model
+ID/path; CTC models do not receive language prompts. To exercise local custom
+code, add audited `.py` files under the snapshot, set `"trust_local_code": true`
+in manifest `adapter_options`, and remember that `auto_map` is only honored for
 local files inside the mounted snapshot; remote code is never fetched.

@@ -13,6 +13,9 @@ def test_worker_transformers5_dockerfile_pins_runtime_and_forces_offline_mode() 
     )
 
     assert "FROM python:3.12-slim-bookworm@sha256:" in dockerfile
+    assert "pip==26.3.1" in dockerfile
+    assert "setuptools==84.2.1" in dockerfile
+    assert "wheel==0.48.0" in dockerfile
     assert "transformers==5.27.1" in dockerfile
     assert "mistral-common[audio]==1.13.1" in dockerfile
     assert "accelerate==1.16.0" in dockerfile
@@ -20,10 +23,21 @@ def test_worker_transformers5_dockerfile_pins_runtime_and_forces_offline_mode() 
     assert "fastapi==0.168.4" in dockerfile
     assert "pydantic==2.14.4" in dockerfile
     assert "uvicorn[standard]==0.58.0" in dockerfile
-    assert "version('transformers') == '5.27.1'" in dockerfile
-    assert "version('mistral-common') == '1.13.1'" in dockerfile
-    assert "version('accelerate') == '1.16.0'" in dockerfile
-    assert "version('torch') == '2.9.1+cu130'" in dockerfile
+    assert "numpy==2.3.5" in dockerfile
+    for package, version in [
+        ("pip", "26.3.1"),
+        ("setuptools", "84.2.1"),
+        ("wheel", "0.48.0"),
+        ("transformers", "5.27.1"),
+        ("mistral-common", "1.13.1"),
+        ("accelerate", "1.16.0"),
+        ("torch", "2.9.1+cu130"),
+        ("fastapi", "0.168.4"),
+        ("pydantic", "2.14.4"),
+        ("uvicorn", "0.58.0"),
+        ("numpy", "2.3.5"),
+    ]:
+        assert f"version({package!r}) == {version!r}" in dockerfile
     assert "VoxtralRealtimeForConditionalGeneration" in dockerfile
     assert "HF_HUB_OFFLINE=1" in dockerfile
     assert "TRANSFORMERS_OFFLINE=1" in dockerfile

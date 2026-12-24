@@ -241,6 +241,11 @@ def test_transcript_text_normalization_strips_markers_and_collapses_whitespace()
     assert normalize_transcript_text(raw) == "caf\u00e9 m\u00e2ison"
 
 
+def test_transcript_text_normalization_strips_multi_subtag_lang_prefix() -> None:
+    assert normalize_transcript_text("lang:zh-Hans-CN 你好") == "你好"
+    assert normalize_transcript_text("lang:ar lang:ar مرحبا") == "مرحبا"
+
+
 def test_language_helpers_normalize_codes_and_aliases() -> None:
     assert normalize_language("Darija") == "ary"
     assert normalize_language("moroccan arabic") == "ary"

@@ -177,16 +177,34 @@ def test_startup_fails_clearly_for_invalid_snapshot_before_loading(
     assert runtime.load_calls == []
 
 
-def test_startup_runtime_failure_is_retryable_and_clear(tmp_path: Path) -> None:
+def test_startup_runtime_failure_is_retryable_and_clear(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_logging(logging.INFO)
     config = make_config(tmp_path)
     runtime = RecordingRuntime(load_error=RuntimeError("CUDA is not available"))
 
-    with pytest.raises(WorkerStartupError, match="CUDA is not available") as excinfo:
+    with pytest.raises(WorkerStartupError, match="failed to load the model snapshot") as excinfo:
         create_worker_app(config, runtime=runtime)
 
     assert excinfo.value.code == "startup_failed"
     assert excinfo.value.status_code == 503
     assert excinfo.value.retryable is True
+    assert "CUDA is not available" not in str(excinfo.value)
+    output = capsys.readouterr().out
+    assert "CUDA is not available" not in output
+    records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    failed = [
+        record for record in records if record.get("event") == "worker.startup.failed"
+    ]
+    assert failed
+    startup_log = failed[-1]
+    assert startup_log["error_code"] == "startup_failed"
+    assert startup_log["error_type"] == "worker_error"
+    assert startup_log["error"] == (
+        "The worker failed to load the model snapshot during startup."
+    )
+    assert startup_log["reason"] == "RuntimeError"
 
 
 def test_health_and_capabilities_require_internal_token(tmp_path: Path) -> None:
@@ -198,6 +216,7 @@ def test_health_and_capabilities_require_internal_token(tmp_path: Path) -> None:
             missing = client.get(path)
             assert missing.status_code == 401
             assert missing.json()["error"]["code"] == "unauthorized"
+            assert missing.json()["error"]["type"] == "worker_error"
             assert missing.json()["error"]["retryable"] is False
 
         health = client.get("/health", headers=HEADERS)
@@ -554,8 +573,10 @@ def test_request_shape_validation_uses_normalized_error_envelope(
 
     assert invalid.status_code == 422
     assert invalid.json()["error"]["code"] == "invalid_request"
+    assert invalid.json()["error"]["type"] == "worker_error"
     assert invalid.json()["error"]["retryable"] is False
     assert not_found.status_code == 404
+    assert not_found.json()["error"]["type"] == "worker_error"
     assert not_found.json()["error"]["retryable"] is False
 
 
@@ -592,6 +613,7 @@ def test_runtime_errors_are_classified_in_http_response(
 
     assert response.status_code == status_code
     assert response.json()["error"]["code"] == code
+    assert response.json()["error"]["type"] == "worker_error"
     assert response.json()["error"]["retryable"] is retryable
     assert "CUDA exploded" not in response.json()["error"]["message"]
     assert "bad input" not in response.json()["error"]["message"]
@@ -683,3 +705,55 @@ def test_worker_logs_request_id_for_auth_and_shape_failures(
         and record.get("component") == "worker-transformers5"
         for record in failed
     )
+    assert all(
+        record.get("error_code") is not None
+        and record.get("error_type") == "worker_error"
+        for record in failed
+    )
+    by_request = {record.get("request_id"): record for record in failed}
+    assert by_request["auth-failure-123"]["error_code"] == "unauthorized"
+    assert by_request["shape-failure-456"]["error_code"] == "invalid_request"
+
+
+def test_unexpected_exception_returns_classified_503_and_logs_error_fields(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_logging(logging.INFO)
+    config = make_config(tmp_path)
+    app = create_worker_app(config, runtime=RecordingRuntime())
+
+    @app.get("/explode")
+    async def explode() -> dict[str, str]:
+        raise RuntimeError("SECRET_RUNTIME_DETAIL")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get(
+            "/explode", headers={"X-Request-ID": "exception-request-789"}
+        )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": {
+            "message": "The worker runtime failed unexpectedly.",
+            "type": "worker_error",
+            "code": "inference_failed",
+            "retryable": True,
+        }
+    }
+    output = capsys.readouterr().out
+    assert "SECRET_RUNTIME_DETAIL" not in output
+    records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    failed = [
+        record
+        for record in records
+        if record.get("event") == "request.failed"
+        and record.get("request_id") == "exception-request-789"
+    ]
+    assert failed
+    request_log = failed[-1]
+    assert request_log["status_code"] == 503
+    assert request_log["error_code"] == "inference_failed"
+    assert request_log["error_type"] == "worker_error"
+    assert request_log["component"] == "worker-transformers5"
+    assert request_log["worker_id"] == "worker-test"
+    assert request_log["model_id"] == "voxtral-realtime-4b"

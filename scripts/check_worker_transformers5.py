@@ -14,6 +14,26 @@ from typing import Any
 DEFAULT_BASE_URL = "http://127.0.0.1:9002"
 
 
+class _RequestFailure(Exception):
+    def __init__(self, message: str, *, retryable_health: bool) -> None:
+        super().__init__(message)
+        self.retryable_health = retryable_health
+
+
+def _http_error_retryable(status_code: int, detail: str) -> bool:
+    if status_code < 500:
+        return False
+    try:
+        payload = json.loads(detail)
+    except json.JSONDecodeError:
+        return status_code in (502, 503, 504)
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict) and isinstance(error.get("retryable"), bool):
+            return bool(error["retryable"])
+    return status_code in (502, 503, 504)
+
+
 def _request_json(
     url: str,
     *,
@@ -30,17 +50,65 @@ def _request_json(
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = json.loads(response.read().decode("utf-8"))
-            if not isinstance(body, dict):
-                raise SystemExit(f"{method} {url} returned a non-object JSON response")
-            return int(response.status), body
+            raw_bytes = response.read()
+            status = int(response.status)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise SystemExit(
-            f"{method} {url} failed with HTTP {exc.code}: {detail[:500]}"
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")
+        except OSError:
+            detail = ""
+        raise _RequestFailure(
+            f"{method} {url} failed with HTTP {exc.code}: {detail[:500]}",
+            retryable_health=_http_error_retryable(exc.code, detail),
         ) from None
     except urllib.error.URLError as exc:
-        raise SystemExit(f"{method} {url} failed: {exc.reason}") from None
+        raise _RequestFailure(
+            f"{method} {url} failed: {exc.reason}",
+            retryable_health=True,
+        ) from None
+    except TimeoutError:
+        raise _RequestFailure(
+            f"{method} {url} timed out after {timeout:g}s",
+            retryable_health=True,
+        ) from None
+    except OSError as exc:
+        raise _RequestFailure(
+            f"{method} {url} failed: {exc}",
+            retryable_health=True,
+        ) from None
+    try:
+        body = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _RequestFailure(
+            f"{method} {url} returned invalid JSON: {exc}",
+            retryable_health=False,
+        ) from None
+    if not isinstance(body, dict):
+        raise _RequestFailure(
+            f"{method} {url} returned a non-object JSON response",
+            retryable_health=False,
+        )
+    return status, body
+
+
+def _require_request_json(
+    url: str,
+    *,
+    token: str,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    timeout: float,
+) -> tuple[int, dict[str, Any]]:
+    try:
+        return _request_json(
+            url,
+            token=token,
+            method=method,
+            payload=payload,
+            timeout=timeout,
+        )
+    except _RequestFailure as exc:
+        raise SystemExit(str(exc)) from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -86,14 +154,14 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=min(args.timeout, 10.0),
             )
             break
-        except SystemExit:
-            if time.monotonic() >= wait_deadline:
-                raise
+        except _RequestFailure as exc:
+            if not exc.retryable_health or time.monotonic() >= wait_deadline:
+                raise SystemExit(str(exc)) from None
             time.sleep(2.0)
     if health.get("status") != "ok":
         raise SystemExit(f"unexpected health response: {health}")
 
-    _, capabilities = _request_json(
+    _, capabilities = _require_request_json(
         f"{base_url}/capabilities",
         token=args.token,
         timeout=args.timeout,
@@ -118,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
             "adapter_options": adapter_options,
         },
     }
-    _, result = _request_json(
+    _, result = _require_request_json(
         f"{base_url}/transcribe",
         token=args.token,
         method="POST",

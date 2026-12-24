@@ -10,8 +10,8 @@ import numpy as np
 from asr_contracts import WorkerChunk
 from asr_worker_transformers5.adapters import DecodedChunk
 from asr_worker_transformers5.errors import InvalidAudioError
+from asr_worker_transformers5.parsing import SAMPLE_RATE
 
-SAMPLE_RATE = 16_000
 SAMPLE_WIDTH_BYTES = 2
 DURATION_TOLERANCE_SECONDS = 0.05
 

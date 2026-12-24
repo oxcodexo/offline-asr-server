@@ -68,6 +68,10 @@ def _unauthorized_error() -> WorkerError:
     )
 
 
+def _unexpected_error() -> RuntimeFailureError:
+    return RuntimeFailureError("The worker runtime failed unexpectedly.")
+
+
 def _validate_chunks(
     chunks: list[WorkerChunk], *, chunk_max_seconds: float
 ) -> None:
@@ -131,7 +135,7 @@ def create_worker_app(
         )
     except Exception as exc:
         startup_error = WorkerStartupError(
-            f"worker failed to load model snapshot: {exc}"
+            "The worker failed to load the model snapshot during startup."
         )
         logger.error(
             "worker startup model load failed",
@@ -144,7 +148,8 @@ def create_worker_app(
                 "gpu_id": config.gpu_id,
                 "error_code": startup_error.code,
                 "error_type": startup_error.error_type,
-                "error": str(startup_error),
+                "error": startup_error.message,
+                "reason": type(exc).__name__,
             },
         )
         raise startup_error from exc
@@ -205,6 +210,7 @@ def create_worker_app(
                 request.state.request_id = body_request_id
         error = InvalidRequestError("invalid transcription request shape")
         request.state.error_code = error.code
+        request.state.error_type = error.error_type
         return _error_response(error)
 
     @app.exception_handler(StarletteHTTPException)
@@ -218,14 +224,16 @@ def create_worker_app(
             retryable=False,
         )
         request.state.error_code = error.code
+        request.state.error_type = error.error_type
         return _error_response(error)
 
     @app.exception_handler(Exception)
     async def unexpected_error_handler(
         request: Request, _exc: Exception
     ) -> JSONResponse:
-        error = RuntimeFailureError("The worker runtime failed unexpectedly.")
+        error = _unexpected_error()
         request.state.error_code = error.code
+        request.state.error_type = error.error_type
         return _error_response(error)
 
     @app.middleware("http")
@@ -249,15 +257,17 @@ def create_worker_app(
         except Exception:
             duration_ms = round((time.perf_counter() - started) * 1000, 3)
             request_id = getattr(request.state, "request_id", None)
+            error = _unexpected_error()
             logger.error(
                 "worker request failed",
                 extra={
                     **request_context,
                     "request_id": request_id,
                     "event": "request.failed",
-                    "status_code": 500,
+                    "status_code": error.status_code,
                     "duration_ms": duration_ms,
-                    "error_code": "worker_failure",
+                    "error_code": error.code,
+                    "error_type": error.error_type,
                     "chunk_count": getattr(request.state, "chunk_count", None),
                 },
             )

@@ -6,20 +6,13 @@ import struct
 import wave
 from pathlib import Path
 
-from asr_worker_transformers5.snapshot import REQUIRED_FILES_BY_ADAPTER
+from asr_worker_transformers5.snapshot import (
+    ARCHITECTURE_FAMILIES,
+    REQUIRED_FILES_BY_ADAPTER,
+)
 
 VOXTRAL_REQUIRED_FILES = REQUIRED_FILES_BY_ADAPTER["voxtral-realtime"]
 GENERIC_REQUIRED_FILES = REQUIRED_FILES_BY_ADAPTER["hf-generic"]
-
-GENERIC_MODEL_TYPES = {
-    "WhisperForConditionalGeneration": "whisper",
-    "Speech2TextForConditionalGeneration": "speech_to_text",
-    "Wav2Vec2ForCTC": "wav2vec2",
-    "Wav2Vec2ConformerForCTC": "wav2vec2-conformer",
-    "HubertForCTC": "hubert",
-    "WavLMForCTC": "wavlm",
-    "UniSpeechForCTC": "unispeech",
-}
 
 
 def safetensors_bytes(
@@ -179,10 +172,15 @@ def write_generic_snapshot(
     auto_map: dict[str, object] | None = None,
 ) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    resolved_model_type = (
-        model_type if model_type is not None else GENERIC_MODEL_TYPES.get(architecture, "custom")
-    )
-    is_ctc = architecture.endswith("ForCTC")
+    if model_type is None:
+        if architecture in ARCHITECTURE_FAMILIES:
+            model_type = sorted(ARCHITECTURE_FAMILIES[architecture][1])[0]
+        else:
+            model_type = "custom"
+    resolved_model_type = model_type
+    is_ctc = ARCHITECTURE_FAMILIES.get(
+        architecture, ("seq2seq", frozenset())
+    )[0] == "ctc"
     config: dict[str, object] = {
         "architectures": [architecture],
         "model_type": resolved_model_type,

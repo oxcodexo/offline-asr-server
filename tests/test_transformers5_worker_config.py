@@ -260,15 +260,28 @@ def test_worker_config_rejects_invalid_values(key: str, value: str) -> None:
         parse_worker_config([], env)
 
 
-def test_cli_numeric_parse_errors_report_env_setting() -> None:
-    with pytest.raises(WorkerConfigError, match="ASR_WORKER_PORT"):
+def test_cli_numeric_parse_errors_report_cli_flag() -> None:
+    with pytest.raises(WorkerConfigError, match="--port"):
         parse_worker_config(["--port", "not-a-port"], REQUIRED_ENV)
 
     with pytest.raises(
-        WorkerConfigError, match="ASR_WORKER_GPU_MEMORY_UTILIZATION"
+        WorkerConfigError, match="--gpu-memory-utilization"
     ):
         parse_worker_config(
             ["--gpu-memory-utilization", "not-a-number"], REQUIRED_ENV
+        )
+
+    with pytest.raises(WorkerConfigError, match="--port"):
+        parse_worker_config(["--port", "70000"], REQUIRED_ENV)
+
+
+def test_cli_adapter_options_errors_report_cli_flag() -> None:
+    with pytest.raises(WorkerConfigError, match="--adapter-options"):
+        parse_worker_config(["--adapter-options", "{broken"], REQUIRED_ENV)
+
+    with pytest.raises(WorkerConfigError, match="--adapter-options"):
+        parse_worker_config(
+            ["--adapter-options", '{"unknown": 1}'], REQUIRED_ENV
         )
 
 

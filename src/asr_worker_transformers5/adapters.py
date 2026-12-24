@@ -16,6 +16,9 @@ from asr_worker_transformers5.errors import (
 )
 from asr_worker_transformers5.languages import normalize_language_hint
 from asr_worker_transformers5.parsing import (
+    ADAPTER_HF_GENERIC,
+    ADAPTER_VOXTRAL_REALTIME,
+    MAX_BATCH_SIZE,
     AdapterOptions,
     ManifestAdapterOptions,
     derive_max_new_tokens,
@@ -25,12 +28,7 @@ from asr_worker_transformers5.runtime import (
     GenerationItem,
     Transformers5RuntimeLike,
 )
-from asr_worker_transformers5.snapshot import (
-    ADAPTER_HF_GENERIC,
-    SnapshotInfo,
-)
-
-MAX_BATCH_SIZE = 128
+from asr_worker_transformers5.snapshot import SnapshotInfo
 
 
 @dataclass(frozen=True)
@@ -164,7 +162,6 @@ class HfGenericAdapter(_ChunkAdapterBase):
         super().__init__(manifest_options=manifest_options)
         if snapshot is not None and snapshot.adapter != ADAPTER_HF_GENERIC:
             raise ValueError("HfGenericAdapter requires an hf-generic snapshot")
-        self._snapshot = snapshot
 
     def _normalize_and_check_hint(self, language_hint: str | None) -> str | None:
         code = _normalize_language_hint(language_hint)
@@ -197,8 +194,8 @@ class HfGenericAdapter(_ChunkAdapterBase):
 
 
 ADAPTER_TYPES: dict[str, type[_ChunkAdapterBase]] = {
-    "voxtral-realtime": VoxtralRealtimeAdapter,
-    "hf-generic": HfGenericAdapter,
+    ADAPTER_VOXTRAL_REALTIME: VoxtralRealtimeAdapter,
+    ADAPTER_HF_GENERIC: HfGenericAdapter,
 }
 
 
@@ -208,7 +205,7 @@ def create_adapter(
     manifest_options: ManifestAdapterOptions | None = None,
     snapshot: SnapshotInfo | None = None,
 ) -> _ChunkAdapterBase:
-    if name == "hf-generic":
+    if name == ADAPTER_HF_GENERIC:
         return HfGenericAdapter(
             manifest_options=manifest_options,
             snapshot=snapshot,

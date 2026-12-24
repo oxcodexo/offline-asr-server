@@ -21,7 +21,8 @@ RUN apt-get update \
 
 # CUDA 13.x PyTorch wheels are self-contained; the host NVIDIA driver is injected
 # at runtime by the NVIDIA Container Toolkit. vLLM is intentionally never installed.
-RUN python -m pip install --no-cache-dir --upgrade pip setuptools wheel \
+RUN python -m pip install --no-cache-dir --upgrade \
+        "pip==26.3.1" "setuptools==84.2.1" "wheel==0.48.0" \
     && python -m pip install --no-cache-dir \
         --extra-index-url https://download.pytorch.org/whl/cu130 \
         "torch==2.9.1+cu130" \
@@ -32,7 +33,7 @@ RUN python -m pip install --no-cache-dir --upgrade pip setuptools wheel \
         "fastapi==0.168.4" \
         "pydantic==2.14.4" \
         "uvicorn[standard]==0.58.0" \
-        "numpy>=1.26,<2.4"
+        "numpy==2.3.5"
 
 WORKDIR /app
 COPY pyproject.toml README.md ./
@@ -40,6 +41,9 @@ COPY src ./src
 RUN python -m pip install --no-cache-dir --no-deps .
 
 RUN python -c "from importlib.metadata import version; from importlib.util import find_spec; \
+    assert version('pip') == '26.3.1'; \
+    assert version('setuptools') == '84.2.1'; \
+    assert version('wheel') == '0.48.0'; \
     assert version('transformers') == '5.27.1'; \
     assert version('mistral-common') == '1.13.1'; \
     assert version('accelerate') == '1.16.0'; \
@@ -47,6 +51,7 @@ RUN python -c "from importlib.metadata import version; from importlib.util impor
     assert version('fastapi') == '0.168.4'; \
     assert version('pydantic') == '2.14.4'; \
     assert version('uvicorn') == '0.58.0'; \
+    assert version('numpy') == '2.3.5'; \
     assert find_spec('vllm') is None; \
     import transformers; \
     from transformers import VoxtralRealtimeForConditionalGeneration; \

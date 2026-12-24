@@ -15,6 +15,7 @@ from asr_logging import register_secret
 from asr_worker_transformers5.errors import InvalidAdapterOptionsError
 from asr_worker_transformers5.parsing import (
     KNOWN_ADAPTERS,
+    MAX_BATCH_SIZE,
     ManifestAdapterOptions,
     parse_manifest_adapter_options,
 )
@@ -23,7 +24,6 @@ from asr_worker_transformers5.snapshot import REQUIRED_FILES_BY_ADAPTER
 DEFAULT_GPU_ID = 0
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
 DEFAULT_BATCH_SIZE = 8
-MAX_BATCH_SIZE = 128
 DEFAULT_CHUNK_MAX_SECONDS = 30.0
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9002
@@ -168,25 +168,25 @@ def _value(
     return raw
 
 
-def _parse_int(value: str | None, *, env_name: str, default: int) -> int:
+def _parse_int(value: str | None, *, source: str, default: int) -> int:
     if value is None:
         return default
     try:
         return int(value.strip())
     except ValueError:
         raise WorkerConfigError(
-            f"invalid {env_name}: expected an integer"
+            f"invalid {source}: expected an integer"
         ) from None
 
 
-def _parse_float(value: str | None, *, env_name: str, default: float) -> float:
+def _parse_float(value: str | None, *, source: str, default: float) -> float:
     if value is None:
         return default
     try:
         return float(value.strip())
     except ValueError:
         raise WorkerConfigError(
-            f"invalid {env_name}: expected a number"
+            f"invalid {source}: expected a number"
         ) from None
 
 
@@ -196,6 +196,11 @@ def _parse_adapter_options(
     *,
     adapter: str,
 ) -> ManifestAdapterOptions:
+    source = (
+        "--adapter-options"
+        if cli_value is not None
+        else "ASR_WORKER_ADAPTER_OPTIONS"
+    )
     raw = (
         cli_value
         if cli_value is not None
@@ -207,11 +212,11 @@ def _parse_adapter_options(
             parsed = json.loads(raw)
         except json.JSONDecodeError:
             raise WorkerConfigError(
-                "invalid ASR_WORKER_ADAPTER_OPTIONS: expected a JSON object"
+                f"invalid {source}: expected a JSON object"
             ) from None
         if not isinstance(parsed, dict):
             raise WorkerConfigError(
-                "invalid ASR_WORKER_ADAPTER_OPTIONS: expected a JSON object"
+                f"invalid {source}: expected a JSON object"
             )
         payload = parsed
     if adapter not in KNOWN_ADAPTERS:
@@ -221,7 +226,7 @@ def _parse_adapter_options(
         return parse_manifest_adapter_options(adapter, payload)
     except InvalidAdapterOptionsError as exc:
         raise WorkerConfigError(
-            f"invalid ASR_WORKER_ADAPTER_OPTIONS: {exc.message}"
+            f"invalid {source}: {exc.message}"
         ) from None
 
 
@@ -233,6 +238,56 @@ def parse_worker_config(
 
     args = _build_parser().parse_args(argv)
     environ = os.environ if env is None else env
+    field_labels = {
+        "model_id": (
+            "--model-id"
+            if args.model_id is not None
+            else "ASR_WORKER_MODEL_ID"
+        ),
+        "model_path": (
+            "--model-path"
+            if args.model_path is not None
+            else "ASR_WORKER_MODEL_PATH"
+        ),
+        "adapter": (
+            "--adapter" if args.adapter is not None else "ASR_WORKER_ADAPTER"
+        ),
+        "internal_token": (
+            "--token"
+            if args.internal_token is not None
+            else "ASR_WORKER_INTERNAL_TOKEN"
+        ),
+        "gpu_id": (
+            "--gpu-id"
+            if args.gpu_id is not None
+            else "ASR_WORKER_GPU_ID"
+        ),
+        "gpu_memory_utilization": (
+            "--gpu-memory-utilization"
+            if args.gpu_memory_utilization is not None
+            else "ASR_WORKER_GPU_MEMORY_UTILIZATION"
+        ),
+        "batch_size": (
+            "--batch-size"
+            if args.batch_size is not None
+            else "ASR_WORKER_BATCH_SIZE"
+        ),
+        "chunk_max_seconds": (
+            "--chunk-max-seconds"
+            if args.chunk_max_seconds is not None
+            else "ASR_WORKER_CHUNK_MAX_SECONDS"
+        ),
+        "host": "--host" if args.host is not None else "ASR_WORKER_HOST",
+        "port": "--port" if args.port is not None else "ASR_WORKER_PORT",
+        "worker_id": (
+            "--worker-id" if args.worker_id is not None else "ASR_WORKER_ID"
+        ),
+        "log_level": (
+            "--log-level"
+            if args.log_level is not None
+            else "ASR_WORKER_LOG_LEVEL"
+        ),
+    }
 
     model_id = _value(
         args.model_id,
@@ -295,20 +350,20 @@ def parse_worker_config(
     if log_level is None:
         log_level = DEFAULT_LOG_LEVEL
 
-    field_env_names = {
-        "model_id": "ASR_WORKER_MODEL_ID",
-        "model_path": "ASR_WORKER_MODEL_PATH",
-        "adapter": "ASR_WORKER_ADAPTER",
-        "internal_token": "ASR_WORKER_INTERNAL_TOKEN",
-        "gpu_id": "ASR_WORKER_GPU_ID",
-        "gpu_memory_utilization": "ASR_WORKER_GPU_MEMORY_UTILIZATION",
-        "batch_size": "ASR_WORKER_BATCH_SIZE",
-        "chunk_max_seconds": "ASR_WORKER_CHUNK_MAX_SECONDS",
-        "host": "ASR_WORKER_HOST",
-        "port": "ASR_WORKER_PORT",
-        "worker_id": "ASR_WORKER_ID",
-        "log_level": "ASR_WORKER_LOG_LEVEL",
-    }
+    field_names = (
+        "model_id",
+        "model_path",
+        "adapter",
+        "internal_token",
+        "gpu_id",
+        "gpu_memory_utilization",
+        "batch_size",
+        "chunk_max_seconds",
+        "host",
+        "port",
+        "worker_id",
+        "log_level",
+    )
     try:
         worker_config = WorkerConfig(
             model_id=model_id or "",
@@ -316,27 +371,31 @@ def parse_worker_config(
             adapter=adapter or "",
             internal_token=internal_token or "",
             gpu_id=_parse_int(
-                gpu_id_raw, env_name="ASR_WORKER_GPU_ID", default=DEFAULT_GPU_ID
+                gpu_id_raw,
+                source=field_labels["gpu_id"],
+                default=DEFAULT_GPU_ID,
             ),
             gpu_memory_utilization=_parse_float(
                 utilization_raw,
-                env_name="ASR_WORKER_GPU_MEMORY_UTILIZATION",
+                source=field_labels["gpu_memory_utilization"],
                 default=DEFAULT_GPU_MEMORY_UTILIZATION,
             ),
             batch_size=_parse_int(
                 batch_size_raw,
-                env_name="ASR_WORKER_BATCH_SIZE",
+                source=field_labels["batch_size"],
                 default=batch_default,
             ),
             chunk_max_seconds=_parse_float(
                 chunk_max_raw,
-                env_name="ASR_WORKER_CHUNK_MAX_SECONDS",
+                source=field_labels["chunk_max_seconds"],
                 default=DEFAULT_CHUNK_MAX_SECONDS,
             ),
             adapter_options=manifest_options,
             host=host,
             port=_parse_int(
-                port_raw, env_name="ASR_WORKER_PORT", default=DEFAULT_PORT
+                port_raw,
+                source=field_labels["port"],
+                default=DEFAULT_PORT,
             ),
             worker_id=worker_id,
             log_level=log_level,
@@ -348,12 +407,12 @@ def parse_worker_config(
     except ValueError as exc:
         message = str(exc)
         field_name = next(
-            (name for name in field_env_names if message.startswith(name)),
+            (name for name in field_names if message.startswith(name)),
             None,
         )
         if field_name is not None:
-            env_name = field_env_names[field_name]
-            raise WorkerConfigError(f"invalid {env_name}: {message}") from None
+            source = field_labels[field_name]
+            raise WorkerConfigError(f"invalid {source}: {message}") from None
         raise WorkerConfigError(f"invalid worker configuration: {message}") from None
 
 
