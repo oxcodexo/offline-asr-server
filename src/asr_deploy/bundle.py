@@ -174,7 +174,7 @@ class BundleResult:
     archive_path: Path | None = None
 
     @property
-    def total_bytes(self) -> int:
+    def image_bytes(self) -> int:
         images = self.manifest.get("images", [])
         if not isinstance(images, list):
             return 0
@@ -485,6 +485,15 @@ def _default_image_provider(repo_root: Path) -> ImageProvider:
     return provider
 
 
+def _gzip_archive_problem(path: Path, *, image: str, display: str) -> str | None:
+    with path.open("rb") as handle:
+        if handle.read(2) != b"\x1f\x8b":
+            return f"image archive is not gzip-compressed: {display}"
+    if path.stat().st_size == 0:
+        return f"image archive is empty for {image}"
+    return None
+
+
 def assemble_bundle(
     repo_root: Path,
     output_dir: Path,
@@ -533,14 +542,11 @@ def assemble_bundle(
                 raise BundleError(
                     f"image provider did not create archive for {spec.image}: {archive_path}"
                 )
-            with archive_path.open("rb") as handle:
-                magic = handle.read(2)
-            if magic != b"\x1f\x8b":
-                raise BundleError(
-                    f"image archive for {spec.image} is not gzip-compressed: {archive_path}"
-                )
-            if archive_path.stat().st_size == 0:
-                raise BundleError(f"image archive is empty for {spec.image}")
+            problem = _gzip_archive_problem(
+                archive_path, image=spec.image, display=str(archive_path)
+            )
+            if problem is not None:
+                raise BundleError(problem)
 
         manifest = _write_manifest_and_checksums(
             output_dir, version=version, build_metadata=build_metadata
@@ -696,11 +702,13 @@ def verify_bundle(
         for spec in IMAGES:
             archive = bundle_dir / "images" / spec.archive_name
             if archive.is_file():
-                with archive.open("rb") as handle:
-                    if handle.read(2) != b"\x1f\x8b":
-                        errors.append(
-                            f"image archive is not gzip-compressed: images/{spec.archive_name}"
-                        )
+                problem = _gzip_archive_problem(
+                    archive,
+                    image=spec.image,
+                    display=f"images/{spec.archive_name}",
+                )
+                if problem is not None:
+                    errors.append(problem)
 
     files_meta = manifest.get("files")
     if not isinstance(files_meta, list):
@@ -773,12 +781,11 @@ def verify_bundle_archive(archive_path: Path) -> list[str]:
         raise BundleError(f"bundle archive does not exist: {archive_path}")
     try:
         with tarfile.open(archive_path, "r:*") as archive:
-            names = [member.name for member in archive.getmembers()]
+            members = archive.getmembers()
     except (OSError, tarfile.TarError) as exc:
         raise BundleError(f"cannot read bundle archive {archive_path}: {exc}") from None
+    names = [member.name for member in members]
     errors: list[str] = []
-    with tarfile.open(archive_path, "r:*") as archive:
-        members = archive.getmembers()
     if not members:
         raise BundleError("bundle archive is empty")
     for member in members:
@@ -906,7 +913,7 @@ def build_offline_bundle_main(
             create_bundle_archive(result.output_dir, archive)
             verify_bundle_archive(archive)
         printer(f"Offline bundle assembled at {result.output_dir}")
-        printer(f"Images: {len(IMAGES)} ({format_bytes(result.total_bytes)} compressed)")
+        printer(f"Images: {len(IMAGES)} ({format_bytes(result.image_bytes)} compressed)")
         printer(f"Checksums: {result.output_dir / CHECKSUM_MANIFEST_NAME}")
         if archive is not None:
             printer(f"Archive: {archive} ({format_bytes(archive.stat().st_size)})")

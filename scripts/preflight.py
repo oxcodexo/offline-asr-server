@@ -8,7 +8,7 @@ from pathlib import Path
 
 if sys.version_info < (3, 12):  # noqa: UP036 - portable bundle script may run on host Python
     sys.exit(
-        f"error: {Path(__file__).name} requires Python 3.12+ (for tomllib); "
+        f"error: {Path(__file__).name} requires Python 3.12+; "
         f"found {sys.version_info.major}.{sys.version_info.minor}"
     )
 

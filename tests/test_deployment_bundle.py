@@ -124,7 +124,7 @@ def test_bundle_output_path_is_configurable_and_force_replaces(
         build_metadata={"source_repository": "asr-server"},
     )
     assert result.output_dir == output.resolve()
-    assert result.total_bytes > 0
+    assert result.image_bytes > 0
     assert result.manifest["version"] == "9.9.9"
     assert result.manifest["build_metadata"] == {"source_repository": "asr-server"}
     verify_bundle(output)

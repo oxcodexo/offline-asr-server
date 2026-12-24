@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import tomllib
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 
 class TomlFileError(Exception):
@@ -29,7 +30,15 @@ def read_toml(
     return data
 
 
-def format_validation_errors(exc: Any) -> str:
+class ValidationErrorLike(Protocol):
+    """Minimal validation-error interface from pydantic or a test double."""
+
+    def errors(
+        self, *, include_url: bool = ..., include_input: bool = ...
+    ) -> Sequence[Mapping[str, Any]]: ...
+
+
+def format_validation_errors(exc: ValidationErrorLike) -> str:
     parts: list[str] = []
     for error in exc.errors(include_url=False, include_input=False):
         location = ".".join(str(part) for part in error["loc"]) or "<root>"

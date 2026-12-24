@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
-import stat
 import subprocess
 import tomllib
 from collections.abc import Callable, Sequence
@@ -77,9 +76,6 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
 
 def format_bytes(value: int) -> str:
     """Format a byte count with binary units for operator-facing summaries."""
@@ -121,9 +117,3 @@ def load_toml_file(path: Path, label: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise DeploymentError(f"cannot parse {label} {path}: root must be a table")
     return parsed
-
-
-def mode_string(st_mode: int) -> str:
-    """Return an octal permission string such as 0600."""
-
-    return f"{stat.S_IMODE(st_mode):04o}"

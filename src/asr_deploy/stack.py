@@ -336,6 +336,11 @@ def ensure_stack_images_loaded(
 # -- HTTP readiness ---------------------------------------------------------
 
 
+def _ready_url(config: StackConfig, ops_url: str | None) -> str:
+    base_url = (ops_url or f"http://127.0.0.1:{config.ops_port}").rstrip("/")
+    return f"{base_url}/readyz"
+
+
 def http_status_probe(url: str) -> tuple[int, str]:
     """Return (HTTP status or -1, body/diagnostic) for one readiness probe."""
 
@@ -433,8 +438,7 @@ def start_stack(
         )
     if result.stdout.strip():
         printer(result.stdout.strip())
-    base_url = (ops_url or f"http://127.0.0.1:{config.ops_port}").rstrip("/")
-    ready_url = f"{base_url}/readyz"
+    ready_url = _ready_url(config, ops_url)
     printer(f"Waiting for gateway readiness at {ready_url} (timeout {timeout:g}s) ...")
     wait_for_ready(
         ready_url,
@@ -509,8 +513,7 @@ def status_stack(
         )
     output = result.stdout.strip()
     printer(output if output else "(no gateway/supervisor containers reported)")
-    base_url = (ops_url or f"http://127.0.0.1:{config.ops_port}").rstrip("/")
-    ready_url = f"{base_url}/readyz"
+    ready_url = _ready_url(config, ops_url)
     try:
         status_code, body = probe(ready_url)
     except OSError as exc:
