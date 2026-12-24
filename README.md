@@ -63,6 +63,16 @@ argument/audio-limit derivation, snapshot validation, adapter options, bounded c
 concurrency, child-process supervision, error handling, GPU sizing guidance, and the documented
 real-GPU offline acceptance check using `scripts/check_worker_vllm.py` for both snapshots.
 
+## Transformers 5 GPU worker
+
+`worker-transformers5` serves Voxtral Realtime 4B 2602, Voxtral Realtime 4B Arabic, and
+compatible generic Hugging Face ASR snapshots from read-only local snapshots using pinned
+`transformers==5.27.1` and `mistral-common[audio]==1.13.1` offline. Build the image from
+`docker/worker-transformers5.Dockerfile`; see `docs/worker-transformers5.md` for
+configuration, snapshot validation, adapter options, local custom-code opt-in, error
+handling, and the documented real-GPU offline acceptance checks for both Realtime snapshots
+and one small generic model using `scripts/check_worker_transformers5.py`.
+
 ## Supervisor and Docker Compose
 
 `compose.yaml` starts only the public gateway and the private supervisor; the supervisor

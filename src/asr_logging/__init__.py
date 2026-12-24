@@ -53,6 +53,7 @@ _COMPONENT_PREFIXES = (
     ("asr_supervisor", "supervisor"),
     ("asr_worker_qwen_hf", "worker-qwen-hf"),
     ("asr_worker_vllm", "worker-vllm"),
+    ("asr_worker_transformers5", "worker-transformers5"),
     ("asr_fake_worker", "worker-fake"),
 )
 _REDACTED = "[REDACTED]"

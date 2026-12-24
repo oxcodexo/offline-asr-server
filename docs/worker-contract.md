@@ -163,3 +163,18 @@ internal vLLM OpenAI server and the `/v1/audio/transcriptions` endpoint. See
 argument/environment derivation, snapshot validation, adapter options,
 bounded concurrency, child-process supervision, error classification, and the
 real-GPU offline acceptance check.
+
+## transformers5 worker
+
+`asr_worker_transformers5` implements this contract for Voxtral Realtime 4B
+2602 and its Arabic fine-tune (`adapter = "voxtral-realtime"`) and for
+supported local Hugging Face ASR snapshots (`adapter = "hf-generic"`) using
+pinned `transformers==5.27.1`, `mistral-common[audio]==1.13.1`, and CUDA 13.x
+PyTorch offline. It supports ordered chunk lists within the configured chunk
+cap, normalizes transcript text and language metadata, classifies
+deterministic versus retryable failures, and advertises only batch
+transcription (no realtime WebSocket or streaming). See
+[`docs/worker-transformers5.md`](worker-transformers5.md) for the pinned
+image build, configuration, snapshot validation, adapter options, local
+custom-code opt-in, error classification, and the real-GPU offline
+acceptance checks for both Realtime snapshots and a small generic model.
