@@ -96,7 +96,10 @@ the pinned gateway, supervisor, and three worker images on a connected Linux hos
 verified offline bundle with compressed image tarballs, `compose.yaml`, example configs, scripts,
 docs, and SHA-256 checksums. On the target, `scripts/preflight.py --dry-run` or the real preflight
 validates the host, then `scripts/load_images.py`, `scripts/start_stack.py`, `scripts/status_stack.py`,
-`scripts/logs_stack.py`, and `scripts/stop_stack.py` manage the stack. See
+`scripts/logs_stack.py`, and `scripts/stop_stack.py` manage the stack. On the target with real
+weights, `scripts/smoke_models.py` checks all enabled models with bundled speech fixtures and
+`scripts/load_test.py` benchmarks concurrent sync/async traffic with latency percentiles and
+thresholds. See
 `docs/deployment.md` for the complete bundle transfer, offline Hugging Face snapshot preparation
 (including Voxtral `params.json`/`tekken.json` and BF16-only baseline), secrets, GPU placement and
 reservations, backups, retention, metrics/admin API, troubleshooting, and release checks.

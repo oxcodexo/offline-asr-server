@@ -60,7 +60,8 @@ The resulting bundle layout is verified and checksummed:
 | `compose.yaml` | Production Compose file (image-only, `pull_policy: never`, gateway + supervisor, restart `unless-stopped`, healthchecks, public `8080` and localhost `127.0.0.1:9090` mappings). |
 | `images/*.tar.gz` | Compressed `docker save` tarballs for all five pinned images. |
 | `config/*.example.toml` | Example gateway, supervisor, model manifest (all templates disabled), and secrets files with placeholders. Concrete `*.toml` files, real secrets, runtime state, and model weights are forbidden. |
-| `scripts/` | Preflight, image loader, start/stop/status/logs, bundle verification, stack verification, and worker acceptance scripts. |
+| `scripts/` | Preflight, image loader, start/stop/status/logs, bundle verification, stack verification, GPU smoke (`smoke_models.py`), load/concurrency (`load_test.py`), and worker acceptance scripts. |
+| `fixtures/audio/` | Small bundled 16 kHz mono WAV speech fixtures (`en.wav`, `fr.wav`, `ar.wav`), `manifest.json`, and `PROVENANCE.md` for offline smoke/load checks with per-model override support. |
 | `lib/` | Pure-stdlib deployment and shared manifest-validator modules copied for the target host; no gateway pydantic dependencies are needed for preflight. |
 | `docs/` | This runbook, worker/supervisor docs, and ADRs. |
 | `bundle-manifest.json` | Bundle version, image metadata, and per-file SHA-256/size records. |
@@ -471,6 +472,69 @@ Verify with `scripts/status_stack.py` after reboot. If the stack was explicitly
 stopped with `stop_stack.py` (`docker compose down` removes the containers),
 start it again with `scripts/start_stack.py`.
 
+### GPU smoke and load checks
+
+After the stack is ready with real model weights, run the bundled GPU smoke and
+load checks through the public gateway API. They run offline, require only
+Python 3.12 standard library modules from the bundle, and never need `/v1/admin`
+access. Pass the API key with `ASR_API_KEY` (or `--api-key`); keys are never
+printed.
+
+`scripts/smoke_models.py` discovers enabled models from authenticated
+`GET /v1/models` (or `--manifest /opt/asr-offline-bundle/config/models.toml`),
+selects a bundled fixture compatible with each model's declared `languages`
+(English, French, Arabic/Darija), and for each model checks `verbose_json`
+(non-empty transcript and language, monotonic segments within the reported
+duration), `srt`, and `vtt` responses:
+
+```sh
+export ASR_API_KEY='...from config/secrets.toml...'
+sudo python3 scripts/smoke_models.py \
+  --base-url http://127.0.0.1:8080
+# Limit to selected models/aliases (repeatable):
+python3 scripts/smoke_models.py --model fihria-asr-0.6b --model voxtral-mini-3b
+# Use the manifest instead of GET /v1/models, or override a fixture per model:
+python3 scripts/smoke_models.py --manifest config/models.toml \
+  --fixture fihria-asr-0.6b=ary:/paths/to/darija.wav
+```
+
+Useful smoke options are `--base-url` (default `http://127.0.0.1:8080`),
+`--api-key`, repeatable `--model`, `--manifest`, repeatable
+`--fixture MODEL=[LANG:]PATH` (the language hint must be declared by the model),
+`--fixtures-dir` (default `<bundle>/fixtures/audio`), and `--timeout` (default
+300 s). It reports per-model `[PASS]`/`[FAIL]` status with request timings and a
+summary, and exits non-zero if any model fails. Fixture provenance and hashes
+are in `fixtures/audio/PROVENANCE.md`; use a dialect-specific override such as
+`--fixture fihria-asr-0.6b=ary:/path/to/darija.wav` when evaluating Arabic vs
+Darija separately.
+
+`scripts/load_test.py` mixes concurrent synchronous transcriptions with
+asynchronous jobs (polled to completion, with an optional deterministic subset
+cancelled), reports success/error/cancelled counts, p50/p95/p99/mean latency,
+job queue and processing times, and throughput, and exits non-zero when failure
+thresholds are exceeded. Defaults are conservative: concurrency `2`, `10`
+requests, 70% sync / 30% async, 0% cancellation, 120 s request timeout, 600 s
+job timeout, 0.5 s poll interval, and zero errors allowed:
+
+```sh
+python3 scripts/load_test.py \
+  --base-url http://127.0.0.1:8080 \
+  --concurrency 4 --duration 120 \
+  --sync-percent 70 --cancel-percent 10 \
+  --max-error-rate 0.01 --max-p95-ms 5000 --min-throughput 0.5
+```
+
+Key load options: `--base-url`, `--api-key`, repeatable `--model`, repeatable
+`--fixture MODEL=[LANG:]PATH`, `--fixtures-dir`, `--concurrency`,
+`--requests` or `--duration` (mutually exclusive), `--sync-percent`,
+`--cancel-percent`, `--timeout`, `--job-timeout`, `--poll-interval`,
+`--max-error-rate`, optional `--max-p50-ms`/`--max-p95-ms`/`--max-p99-ms`,
+and `--min-throughput`. Both scripts support `--help`, validate options
+strictly, and use bounded request/job timeouts. Default tests exercise the
+non-network validation, selection, metrics, and error/redaction logic with fake
+transports and no GPU or weights; real execution on the target host with real
+models is a documented release check (section 8).
+
 ## 6. Logs, metrics, admin API, retention, and backups
 
 ### Logs
@@ -621,6 +685,8 @@ internal token; existing clients need the new API keys.
 | API `401` / `403` / `404` | Verify the client sends `Authorization: Bearer <api-key>` from `[api].keys`; restricted keys must include the model in `allowed_models`; admin routes need `[admin]` key (otherwise `404`); disabled/unknown model IDs return not found. Check `scripts/logs_stack.py` for the request ID and structured error code. |
 | Stack unhealthy after reboot | Ensure Docker service is enabled at boot and containers use `restart: unless-stopped`; check `docker ps`, `scripts/status_stack.py`, and `scripts/logs_stack.py --tail 200`. If the stack was explicitly stopped/down before reboot, start it with `scripts/start_stack.py`. |
 | Worker logs needed | `docker ps --filter label=asr.managed=true --filter label=asr.stack=stt-server`, then `docker logs --tail 200 <container>`; workers publish no host ports and use `asr_internal`. |
+| `smoke_models.py` reports `[FAIL]` or no compatible fixture | Confirm the model is enabled and its declared `languages` match bundled fixtures (`en`, `fr`, `ar`/`ary`), pass `--fixture MODEL=[LANG:]PATH` for other languages/dialects, and check gateway/worker logs. Verify `--base-url`, API key, and timeout; the script exits non-zero on any failure and redacts keys. |
+| `load_test.py` threshold failure or job timeout | Inspect the reported error details and queue/processing/latency percentiles, adjust concurrency or request/job timeouts only after checking GPU/worker capacity, and choose release thresholds via `--max-error-rate`, `--max-p50-ms`/`--max-p95-ms`/`--max-p99-ms`, and `--min-throughput`. Cancelled subset jobs are reported separately from errors. |
 
 ## 8. Release checks
 
@@ -645,3 +711,13 @@ on the respective machines:
    applicable `scripts/check_worker_*.py` real-GPU acceptance checks) with the
    NVIDIA runtime available. Confirm the gateway and supervisor recover after a
    host reboot and that `/readyz` is HTTP 200 without internet access.
+   Run the target-host GPU smoke and load release checks with real weights:
+   `scripts/smoke_models.py --base-url http://127.0.0.1:8080` (every enabled
+   model passes transcript, language, segment, SRT/VTT, and timing checks; use
+   `--fixture` for dialect-specific audio) and
+   `scripts/load_test.py --base-url http://127.0.0.1:8080 --concurrency 4
+   --duration 120 --max-p95-ms 5000` (thresholds chosen for the release/pilot).
+   Confirm the reported queue/processing/latency percentiles and throughput meet
+   the release target before external apps depend on the stack. The default
+   unit tests use fake HTTP transports and do not require a GPU, weights, or
+   network; real smoke/load execution remains a target-host release check.

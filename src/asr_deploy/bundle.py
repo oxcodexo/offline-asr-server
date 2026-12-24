@@ -99,9 +99,22 @@ BUNDLE_SCRIPTS: tuple[str, ...] = (
     "scripts/logs_stack.py",
     "scripts/verify_bundle.py",
     "scripts/verify_docker_stack.py",
+    "scripts/smoke_models.py",
+    "scripts/load_test.py",
     "scripts/check_worker_qwen_hf.py",
     "scripts/check_worker_vllm.py",
     "scripts/check_worker_transformers5.py",
+)
+
+BUNDLE_FIXTURE_FILES: tuple[str, ...] = (
+    "fixtures/audio/PROVENANCE.md",
+    "fixtures/audio/manifest.json",
+    "fixtures/audio/ar.wav",
+    "fixtures/audio/en.wav",
+    "fixtures/audio/fr.wav",
+)
+BUNDLED_FIXTURE_AUDIO_FILES = frozenset(
+    rel for rel in BUNDLE_FIXTURE_FILES if rel.endswith(".wav")
 )
 
 REQUIRED_DOCS: tuple[str, ...] = (
@@ -117,9 +130,13 @@ REQUIRED_DOCS: tuple[str, ...] = (
 
 BUNDLE_LIBRARY_FILES: tuple[str, ...] = (
     "lib/asr_deploy/__init__.py",
-    "lib/asr_deploy/common.py",
+    "lib/asr_deploy/acceptance.py",
     "lib/asr_deploy/bundle.py",
+    "lib/asr_deploy/common.py",
+    "lib/asr_deploy/fixtures.py",
+    "lib/asr_deploy/loadtest.py",
     "lib/asr_deploy/preflight.py",
+    "lib/asr_deploy/smoke.py",
     "lib/asr_deploy/stack.py",
     "lib/asr_gateway/__init__.py",
     "lib/asr_gateway/languages.py",
@@ -132,6 +149,7 @@ REQUIRED_BUNDLE_FILES: tuple[str, ...] = (
     BUNDLE_MANIFEST_NAME,
     CHECKSUM_MANIFEST_NAME,
     *CONFIG_EXAMPLES,
+    *BUNDLE_FIXTURE_FILES,
     *BUNDLE_SCRIPTS,
     *REQUIRED_DOCS,
     *BUNDLE_LIBRARY_FILES,
@@ -234,6 +252,8 @@ def required_source_files(repo_root: Path) -> list[tuple[Path, str]]:
     ]
     for rel in CONFIG_EXAMPLES:
         files.append((repo_root / rel, rel))
+    for rel in BUNDLE_FIXTURE_FILES:
+        files.append((repo_root / rel, rel))
     for rel in BUNDLE_SCRIPTS:
         files.append((repo_root / rel, rel))
     for rel in _source_docs(repo_root):
@@ -273,7 +293,10 @@ def forbidden_bundle_path(rel_path: str) -> str | None:
     name = parts[-1].lower() if parts else ""
     if name == "secrets.toml" or name == ".env" or name.startswith(".env."):
         return "secrets/environment file is not allowed in the bundle"
-    if any(name.endswith(suffix) for suffix in FORBIDDEN_WEIGHT_SUFFIXES):
+    if (
+        any(name.endswith(suffix) for suffix in FORBIDDEN_WEIGHT_SUFFIXES)
+        and rel not in BUNDLED_FIXTURE_AUDIO_FILES
+    ):
         return "weight/audio/state artifact is not allowed in the bundle"
     if name.endswith((".sqlite", ".sqlite3", ".db")):
         return "runtime state database is not allowed in the bundle"

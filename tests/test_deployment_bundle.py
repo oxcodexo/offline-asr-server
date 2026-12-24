@@ -61,9 +61,19 @@ def test_assemble_bundle_layout_manifest_checksums_and_archive(
     assert (bundle / "docs" / "deployment.md").is_file()
     assert (bundle / "docs" / "adr").is_dir()
     assert (bundle / "lib" / "asr_deploy" / "preflight.py").is_file()
+    assert (bundle / "lib" / "asr_deploy" / "smoke.py").is_file()
+    assert (bundle / "lib" / "asr_deploy" / "loadtest.py").is_file()
     assert (bundle / "lib" / "asr_gateway" / "manifest.py").is_file()
     assert stat.S_IMODE((bundle / "scripts" / "preflight.py").stat().st_mode) == 0o755
+    assert stat.S_IMODE((bundle / "scripts" / "smoke_models.py").stat().st_mode) == 0o755
+    assert stat.S_IMODE((bundle / "scripts" / "load_test.py").stat().st_mode) == 0o755
     assert stat.S_IMODE((bundle / "compose.yaml").stat().st_mode) == 0o644
+    assert (bundle / "fixtures" / "audio" / "manifest.json").is_file()
+    assert (bundle / "fixtures" / "audio" / "PROVENANCE.md").is_file()
+    for name in ("en.wav", "fr.wav", "ar.wav"):
+        assert (bundle / "fixtures" / "audio" / name).read_bytes() == (
+            ROOT / "fixtures" / "audio" / name
+        ).read_bytes()
 
     images = manifest["images"]
     assert len(images) == len(IMAGES) == 5
@@ -215,6 +225,31 @@ def test_bundle_verification_rejects_state_secrets_and_weights(
         verify_bundle(bundle)
     assert relative_path in str(excinfo.value)
     assert reason in str(excinfo.value)
+
+
+def test_bundle_verification_allows_only_bundled_fixture_wavs(
+    bundle: Path,
+) -> None:
+    # Exact bundled fixture paths are allowed (already present in the bundle);
+    # any other audio path remains forbidden.
+    for allowed in ("fixtures/audio/en.wav", "fixtures/audio/fr.wav", "fixtures/audio/ar.wav"):
+        assert (bundle / allowed).is_file()
+        verify_bundle(bundle)
+
+    for forbidden in (
+        "fixtures/audio/extra.wav",
+        "fixtures/audio/nested/en.wav",
+        "fixtures/other/en.wav",
+        "docs/audio/en.wav",
+    ):
+        target = bundle / forbidden
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"forbidden")
+        with pytest.raises(BundleError) as excinfo:
+            verify_bundle(bundle)
+        assert forbidden in str(excinfo.value)
+        assert "weight/audio/state artifact" in str(excinfo.value)
+        target.unlink()
 
 
 def test_bundle_verification_allows_operator_configs_only_when_requested(
@@ -534,7 +569,8 @@ def test_bundle_library_runs_with_stdlib_only(tmp_path: Path) -> None:
     script = (
         "import sys; "
         "sys.path.insert(0, 'lib'); "
-        "import asr_deploy.preflight, asr_gateway.manifest; "
+        "import asr_deploy.acceptance, asr_deploy.fixtures, asr_deploy.loadtest, "
+        "asr_deploy.preflight, asr_deploy.smoke, asr_gateway.manifest; "
         "assert 'pydantic' not in sys.modules; "
         "assert 'voxtral-vllm' in asr_gateway.manifest.ADAPTERS; "
         "print('stdlib-only-ok')"
@@ -554,6 +590,10 @@ def test_bundle_library_runs_with_stdlib_only(tmp_path: Path) -> None:
         ("src/asr_gateway/manifest.py", "lib/asr_gateway/manifest.py"),
         ("src/asr_gateway/toml_io.py", "lib/asr_gateway/toml_io.py"),
         ("src/asr_deploy/preflight.py", "lib/asr_deploy/preflight.py"),
+        ("src/asr_deploy/fixtures.py", "lib/asr_deploy/fixtures.py"),
+        ("src/asr_deploy/acceptance.py", "lib/asr_deploy/acceptance.py"),
+        ("src/asr_deploy/smoke.py", "lib/asr_deploy/smoke.py"),
+        ("src/asr_deploy/loadtest.py", "lib/asr_deploy/loadtest.py"),
     ):
         assert (bundle / rel_bundle).read_text(encoding="utf-8") == (
             ROOT / rel_source

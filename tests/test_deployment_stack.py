@@ -840,6 +840,8 @@ def test_stack_cli_mains_and_script_syntax_help_and_bundle_bootstrap(
         "stop_stack.py": "--bundle-dir",
         "status_stack.py": "--bundle-dir",
         "logs_stack.py": "--bundle-dir",
+        "smoke_models.py": "--base-url",
+        "load_test.py": "--base-url",
     }
     for name, expected_option in scripts.items():
         path = ROOT / "scripts" / name
