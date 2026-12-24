@@ -122,6 +122,10 @@ A target-host validation script that checks Ubuntu, NVIDIA driver R580+, Docker,
 
 A target-host script that exercises each enabled model through the public API with short audio to verify transcription, segments, formats, and timing using real weights.
 
+## Load test
+
+A target-host script that drives concurrent synchronous transcriptions and asynchronous jobs through the public API, optionally cancels a deterministic subset, and reports failure counts, latency percentiles, queue/processing times, and throughput against configured thresholds using bundled speech fixtures.
+
 ## Voxtral Realtime batch
 
 Offline transcription of Voxtral Realtime 4B or its Arabic fine-tune through the Transformers 5 worker image. Streaming over `/v1/realtime` is a separate phase-2 capability.

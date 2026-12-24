@@ -489,7 +489,9 @@ duration), `srt`, and `vtt` responses:
 
 ```sh
 export ASR_API_KEY='...from config/secrets.toml...'
-sudo python3 scripts/smoke_models.py \
+# Use plain python3 for smoke: sudo's default env_reset would drop ASR_API_KEY,
+# and the public low port is not used for gateway API access.
+python3 scripts/smoke_models.py \
   --base-url http://127.0.0.1:8080
 # Limit to selected models/aliases (repeatable):
 python3 scripts/smoke_models.py --model fihria-asr-0.6b --model voxtral-mini-3b

@@ -146,6 +146,15 @@ def normalize_base_url(value: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
+def _clean_api_key(value: str, *, empty_message: str) -> str:
+    if not value.strip():
+        raise AcceptanceError(empty_message)
+    key = value.strip()
+    if any(character in key for character in "\r\n\0"):
+        raise AcceptanceError("API key contains invalid control characters")
+    return key
+
+
 def resolve_api_key(
     cli_value: str | None, *, env: Mapping[str, str] | None = None
 ) -> str:
@@ -157,15 +166,13 @@ def resolve_api_key(
     else:
         source = os.environ if env is None else env
         value = source.get(API_KEY_ENV)
-    if value is None or not value.strip():
-        raise AcceptanceError(
-            "API key is required: pass --api-key or set the ASR_API_KEY "
-            "environment variable"
-        )
-    key = value.strip()
-    if any(character in key for character in "\r\n\0"):
-        raise AcceptanceError("API key contains invalid control characters")
-    return key
+    required = (
+        "API key is required: pass --api-key or set the ASR_API_KEY "
+        "environment variable"
+    )
+    if value is None:
+        raise AcceptanceError(required)
+    return _clean_api_key(value, empty_message=required)
 
 
 def redact_secret(text: str, secret: str | None) -> str:
@@ -273,14 +280,13 @@ class ApiClient:
         timeout: float = DEFAULT_REQUEST_TIMEOUT,
         transport: HttpTransport | None = None,
     ) -> None:
-        if not api_key.strip():
-            raise AcceptanceError("API key must not be empty")
-        if any(character in api_key for character in "\r\n\0"):
-            raise AcceptanceError("API key contains invalid control characters")
+        cleaned_api_key = _clean_api_key(
+            api_key, empty_message="API key must not be empty"
+        )
         if timeout <= 0 or not math.isfinite(timeout):
             raise AcceptanceError("request timeout must be a positive finite number")
         self._base_url = normalize_base_url(base_url)
-        self._api_key = api_key.strip()
+        self._api_key = cleaned_api_key
         self._timeout = timeout
         self._transport: HttpTransport = (
             urllib_transport if transport is None else transport

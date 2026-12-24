@@ -648,6 +648,17 @@ def test_fixture_selection_matches_declared_languages_and_overrides(
         parse_fixture_override(f"arabic={tmp_path / 'missing.wav'}")
 
 
+def test_fixture_override_preserves_existing_relative_path_with_colon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    colon_path = tmp_path / "foo:bar.wav"
+    colon_path.write_bytes(b"audio")
+    parsed = parse_fixture_override("model=foo:bar.wav")
+    assert parsed.path == colon_path.resolve()
+    assert parsed.language is None
+
+
 # -- shared acceptance client and validation -------------------------------
 
 

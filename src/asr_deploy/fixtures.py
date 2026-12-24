@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import json
-import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from asr_deploy.common import DeploymentError
+from asr_deploy.common import DeploymentError, load_toml_file
 from asr_gateway.languages import normalize_language
 
 FIXTURE_MANIFEST_NAME = "manifest.json"
-FIXTURE_PROVENANCE_NAME = "PROVENANCE.md"
 FIXTURE_MANIFEST_VERSION = 1
 
 
@@ -107,6 +105,21 @@ def _validate_unique_references(models: Sequence[ModelTarget], *, label: str) ->
             seen[reference] = model.id
 
 
+def _parse_model_target(raw: Mapping[str, object], *, label: str) -> ModelTarget:
+    model_id = raw.get("id")
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise AcceptanceError(f"{label}.id must be a non-empty string")
+    aliases = _parse_aliases(raw.get("aliases", []), label=f"{label}.aliases")
+    languages = _parse_languages(
+        raw.get("languages", []), label=f"{label}.languages"
+    )
+    return ModelTarget(
+        id=model_id.strip(),
+        aliases=aliases,
+        languages=languages,
+    )
+
+
 def parse_models_payload(payload: object) -> list[ModelTarget]:
     """Parse the public ``GET /v1/models`` response into enabled model targets."""
 
@@ -120,20 +133,7 @@ def parse_models_payload(payload: object) -> list[ModelTarget]:
         label = f"GET /v1/models data[{index}]"
         if not isinstance(raw, dict):
             raise AcceptanceError(f"{label} must be an object")
-        model_id = raw.get("id")
-        if not isinstance(model_id, str) or not model_id.strip():
-            raise AcceptanceError(f"{label}.id must be a non-empty string")
-        aliases = _parse_aliases(raw.get("aliases", []), label=f"{label}.aliases")
-        languages = _parse_languages(
-            raw.get("languages", []), label=f"{label}.languages"
-        )
-        models.append(
-            ModelTarget(
-                id=model_id.strip(),
-                aliases=aliases,
-                languages=languages,
-            )
-        )
+        models.append(_parse_model_target(raw, label=label))
     if not models:
         raise AcceptanceError("GET /v1/models returned no enabled models")
     _validate_unique_references(models, label="GET /v1/models response")
@@ -144,15 +144,9 @@ def load_model_manifest(path: Path) -> list[ModelTarget]:
     """Read enabled models from a TOML model manifest without touching snapshots."""
 
     try:
-        raw_bytes = path.read_bytes()
-    except OSError as exc:
-        raise AcceptanceError(f"cannot read model manifest {path}: {exc}") from None
-    try:
-        parsed = tomllib.loads(raw_bytes.decode("utf-8"))
-    except UnicodeDecodeError:
-        raise AcceptanceError(f"cannot parse model manifest {path}: invalid UTF-8") from None
-    except tomllib.TOMLDecodeError as exc:
-        raise AcceptanceError(f"cannot parse model manifest {path}: {exc}") from None
+        parsed = load_toml_file(path, "model manifest")
+    except DeploymentError as exc:
+        raise AcceptanceError(str(exc)) from None
     raw_models = parsed.get("models")
     if not isinstance(raw_models, list):
         raise AcceptanceError(f"model manifest {path} must define [[models]] entries")
@@ -161,25 +155,12 @@ def load_model_manifest(path: Path) -> list[ModelTarget]:
         label = f"model manifest {path} models[{index}]"
         if not isinstance(raw, dict):
             raise AcceptanceError(f"{label} must be a table")
-        model_id = raw.get("id")
-        if not isinstance(model_id, str) or not model_id.strip():
-            raise AcceptanceError(f"{label}.id must be a non-empty string")
         enabled = raw.get("enabled", False)
         if not isinstance(enabled, bool):
             raise AcceptanceError(f"{label}.enabled must be a boolean")
         if not enabled:
             continue
-        aliases = _parse_aliases(raw.get("aliases", []), label=f"{label}.aliases")
-        languages = _parse_languages(
-            raw.get("languages", []), label=f"{label}.languages"
-        )
-        models.append(
-            ModelTarget(
-                id=model_id.strip(),
-                aliases=aliases,
-                languages=languages,
-            )
-        )
+        models.append(_parse_model_target(raw, label=label))
     if not models:
         raise AcceptanceError(f"model manifest {path} has no enabled models")
     _validate_unique_references(models, label=f"model manifest {path}")
@@ -311,14 +292,23 @@ def parse_fixture_override(spec: str) -> FixtureOverride:
     language: str | None = None
     path_value = raw_value
     if not raw_value.startswith(("/", "./", "../", "~")) and ":" in raw_value:
-        prefix, remainder = raw_value.split(":", 1)
-        if prefix and remainder:
-            try:
-                language = normalize_language(prefix)
-            except ValueError:
-                language = None
-            else:
-                path_value = remainder
+        whole = Path(raw_value).expanduser()
+        if not whole.is_absolute():
+            whole = Path.cwd() / whole
+        try:
+            whole_exists = whole.is_file()
+        except OSError:
+            whole_exists = False
+        # Preserve relative paths containing a colon when the full path exists.
+        if not whole_exists:
+            prefix, remainder = raw_value.split(":", 1)
+            if prefix and remainder:
+                try:
+                    language = normalize_language(prefix)
+                except ValueError:
+                    language = None
+                else:
+                    path_value = remainder
     candidate = Path(path_value).expanduser()
     if not candidate.is_absolute():
         candidate = Path.cwd() / candidate
@@ -475,7 +465,6 @@ def resolve_fixture_selections(
 __all__ = [
     "FIXTURE_MANIFEST_NAME",
     "FIXTURE_MANIFEST_VERSION",
-    "FIXTURE_PROVENANCE_NAME",
     "AcceptanceError",
     "Fixture",
     "FixtureOverride",

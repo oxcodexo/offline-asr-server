@@ -237,9 +237,16 @@ def summarize_latencies(values: Sequence[float]) -> LatencyStats:
     )
 
 
+def _job_status(payload: Mapping[str, Any], *, context: str) -> str:
+    status = payload.get("status")
+    if not isinstance(status, str) or status not in KNOWN_JOB_STATUSES:
+        raise AcceptanceError(f"{context} returned invalid job status {status!r}")
+    return status
+
+
 def _require_job_object(
     payload: object, *, context: str, expected_id: str | None = None
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str]:
     if not isinstance(payload, dict):
         raise AcceptanceError(f"{context} returned a non-object job response")
     job_id = payload.get("id")
@@ -249,19 +256,7 @@ def _require_job_object(
         raise AcceptanceError(
             f"{context} returned job id {job_id!r}, expected {expected_id!r}"
         )
-    status = payload.get("status")
-    if not isinstance(status, str) or status not in KNOWN_JOB_STATUSES:
-        raise AcceptanceError(
-            f"{context} returned invalid job status {status!r}"
-        )
-    return payload
-
-
-def _job_status(payload: Mapping[str, Any], *, context: str) -> str:
-    status = payload.get("status")
-    if not isinstance(status, str) or status not in KNOWN_JOB_STATUSES:
-        raise AcceptanceError(f"{context} returned invalid job status {status!r}")
-    return status
+    return payload, _job_status(payload, context=context)
 
 
 def _number_or_none(payload: Mapping[str, Any], field: str, *, context: str) -> float | None:
@@ -312,14 +307,24 @@ def _job_failure_message(payload: Mapping[str, Any], job_id: str) -> str:
     return f"job {job_id} failed"
 
 
-def _util_job_result_text(payload: Mapping[str, Any], *, job_id: str) -> str:
+def _validate_succeeded_job_result(
+    payload: Mapping[str, Any], *, job_id: str
+) -> None:
     result = payload.get("result")
     if not isinstance(result, dict):
         raise AcceptanceError(f"job {job_id} succeeded without a result object")
     text = result.get("text")
     if not isinstance(text, str) or not text.strip():
         raise AcceptanceError(f"job {job_id} succeeded with an empty transcript")
-    return text
+
+
+def _job_timeout_error(
+    job_id: str, options: LoadOptions, status: str
+) -> AcceptanceError:
+    return AcceptanceError(
+        f"job {job_id} did not finish within "
+        f"{options.job_timeout_seconds:g}s (last status {status!r})"
+    )
 
 
 def _execute_sync(
@@ -365,7 +370,7 @@ def _execute_async(
         language=target.language_hint,
         timeout=options.timeout_seconds,
     )
-    submitted = _require_job_object(
+    submitted, submitted_status = _require_job_object(
         submitted_raw, context="POST /v1/jobs"
     )
     job_id = str(submitted["id"])
@@ -373,7 +378,7 @@ def _execute_async(
         cancel_raw = client.cancel_job(
             job_id, timeout=options.timeout_seconds
         )
-        current = _require_job_object(
+        current, status = _require_job_object(
             cancel_raw,
             context=f"POST /v1/jobs/{job_id}/cancel",
             expected_id=job_id,
@@ -381,34 +386,27 @@ def _execute_async(
         context = f"POST /v1/jobs/{job_id}/cancel"
     else:
         current = submitted
+        status = submitted_status
         context = "POST /v1/jobs"
-    status = _job_status(current, context=context)
     deadline = started + options.job_timeout_seconds
     while status not in TERMINAL_JOB_STATUSES:
         now = clock()
         if now >= deadline:
-            raise AcceptanceError(
-                f"job {job_id} did not finish within "
-                f"{options.job_timeout_seconds:g}s (last status {status!r})"
-            )
+            raise _job_timeout_error(job_id, options, status)
         sleep(min(options.poll_interval_seconds, deadline - now))
         now = clock()
         if now >= deadline:
-            raise AcceptanceError(
-                f"job {job_id} did not finish within "
-                f"{options.job_timeout_seconds:g}s (last status {status!r})"
-            )
+            raise _job_timeout_error(job_id, options, status)
         remaining = max(0.001, deadline - now)
         polled_raw = client.get_job(
             job_id, timeout=min(options.timeout_seconds, remaining)
         )
-        current = _require_job_object(
+        current, status = _require_job_object(
             polled_raw,
             context=f"GET /v1/jobs/{job_id}",
             expected_id=job_id,
         )
         context = f"GET /v1/jobs/{job_id}"
-        status = _job_status(current, context=context)
     queue_ms, processing_ms = _job_timings_ms(current, context=context)
     if status == "failed":
         return OperationOutcome(
@@ -433,7 +431,7 @@ def _execute_async(
                 processing_ms=processing_ms,
             )
         raise AcceptanceError(f"job {job_id} was cancelled unexpectedly")
-    _util_job_result_text(current, job_id=job_id)
+    _validate_succeeded_job_result(current, job_id=job_id)
     latency_ms = max(0.0, (clock() - started) * 1000.0)
     return OperationOutcome(
         index=index,
