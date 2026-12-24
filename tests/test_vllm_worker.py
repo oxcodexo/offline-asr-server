@@ -151,6 +151,22 @@ def test_startup_fails_clearly_for_invalid_snapshot_before_readiness_wait(
     assert excinfo.value.status_code == 422
     assert excinfo.value.retryable is False
     assert runtime.wait_calls == []
+    assert runtime.close_count == 0
+
+
+def test_invalid_snapshot_fails_before_constructing_internal_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    (config.model_path / "tekken.json").unlink()
+
+    def fail_client(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("internal vLLM client must not be constructed")
+
+    monkeypatch.setattr("asr_worker_vllm.app.HttpVllmClient", fail_client)
+
+    with pytest.raises(SnapshotValidationError, match="tekken.json"):
+        create_worker_app(config)
 
 
 def test_startup_readiness_failure_is_retryable_and_clear(tmp_path: Path) -> None:
@@ -167,6 +183,38 @@ def test_startup_readiness_failure_is_retryable_and_clear(tmp_path: Path) -> Non
     assert excinfo.value.code == "startup_failed"
     assert excinfo.value.status_code == 503
     assert excinfo.value.retryable is True
+    assert runtime.close_count == 0
+
+
+def test_internal_runtime_closes_when_startup_readiness_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path, vllm_startup_timeout_seconds=0.01)
+    clients: list[Any] = []
+
+    class UnreadyClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.close_count = 0
+            clients.append(self)
+
+        def is_ready(self) -> bool:
+            return False
+
+        def transcribe_chunk(
+            self, chunk: Any, *, language: str | None, options: Any
+        ) -> VllmTranscriptionResult:
+            raise AssertionError("transcribe_chunk must not be called")
+
+        def close(self) -> None:
+            self.close_count += 1
+
+    monkeypatch.setattr("asr_worker_vllm.app.HttpVllmClient", UnreadyClient)
+
+    with pytest.raises(WorkerStartupError, match="did not become ready"):
+        create_worker_app(config)
+
+    assert len(clients) == 1
+    assert clients[0].close_count == 1
 
 
 def test_startup_wraps_unexpected_readiness_failure_in_retryable_error(
@@ -629,14 +677,18 @@ def test_worker_logs_worker_model_request_ids_without_transcript_or_token(
         }
     )
     app = create_worker_app(config, runtime=runtime)
-    audio = write_chunk_wav(tmp_path / "chunk.wav", 1.0)
+    audio = write_chunk_wav(tmp_path / "chunk-000.wav", 1.0)
+    second_audio = write_chunk_wav(tmp_path / "chunk-001.wav", 1.0)
 
     with TestClient(app) as client:
         response = client.post(
             "/transcribe",
             json=transcribe_payload(
                 config,
-                [chunk_entry("chunk-000", audio, 0.0, 1.0)],
+                [
+                    chunk_entry("chunk-000", audio, 0.0, 1.0),
+                    chunk_entry("chunk-001", second_audio, 2.0, 3.0),
+                ],
                 request_id="log-request-123",
             ),
             headers=HEADERS,
@@ -661,6 +713,7 @@ def test_worker_logs_worker_model_request_ids_without_transcript_or_token(
     assert transcribe_log["model_id"] == "voxtral-mini-3b"
     assert transcribe_log["status_code"] == 200
     assert transcribe_log["path"] == "/transcribe"
+    assert transcribe_log["chunk_count"] == 2
     assert all("text" not in record for record in records)
     assert any(
         record.get("event") == "worker.startup.loaded"

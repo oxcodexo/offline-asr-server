@@ -22,7 +22,6 @@ MAX_PROMPT_CHARACTERS = 4096
 MAX_COMPLETION_TOKENS = 32_768
 
 VOXTRAL_LANGUAGE_DISPLAY_BY_CODE: dict[str, str] = {
-    "ar": "Arabic",
     "nl": "Dutch",
     "en": "English",
     "fr": "French",

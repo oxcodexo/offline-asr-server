@@ -162,11 +162,11 @@ Supported `options.adapter_options` keys:
 
 Language hints and response language values accept canonical codes or known
 language names (for example `en`, `English`, `fr`, `French`). Voxtral's
-supported adapter languages are `ar`, `de`, `en`, `es`, `fr`, `hi`, `it`,
-`nl`, and `pt`; unsupported hints fail before transcription with
-non-retryable `422` (`unsupported_language`). The worker maps the returned
-vLLM `language` to a supported canonical code, falling back to the request
-hint when the response does not identify a supported language.
+supported adapter languages are `de`, `en`, `es`, `fr`, `hi`, `it`, `nl`,
+and `pt`; unsupported hints fail before transcription with non-retryable
+`422` (`unsupported_language`). The worker maps the returned vLLM `language`
+to a supported canonical code, falling back to the request hint when the
+response does not identify a supported language.
 
 Transcript text cleanup is deterministic: Unicode NFC normalization, removal
 of `<|...|>` control tokens and `<asr_text>` markers, whitespace collapse, and

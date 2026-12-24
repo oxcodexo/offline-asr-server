@@ -102,9 +102,8 @@ def test_request_adapter_options_reject_invalid_values(
         parse_adapter_options(raw)
 
 
-def test_supported_voxtral_language_set_is_the_nine_mistral_languages() -> None:
+def test_supported_voxtral_language_set_is_the_eight_model_languages() -> None:
     assert set(VOXTRAL_LANGUAGE_DISPLAY_BY_CODE) == {
-        "ar",
         "nl",
         "en",
         "fr",
@@ -132,7 +131,6 @@ def test_supported_voxtral_language_set_is_the_nine_mistral_languages() -> None:
         ("German", "de"),
         ("Dutch", "nl"),
         ("Italian", "it"),
-        ("Arabic", "ar"),
     ],
 )
 def test_language_hints_normalize_to_canonical_codes(
@@ -153,7 +151,10 @@ def test_invalid_language_hint_syntax_is_non_retryable_invalid_language(
     assert excinfo.value.retryable is False
 
 
-@pytest.mark.parametrize("hint", ["ru", "zh", "ja", "ary", "Darija", "en-US"])
+@pytest.mark.parametrize(
+    "hint",
+    ["ru", "zh", "ja", "ar", "Arabic", "ary", "Darija", "en-US"],
+)
 def test_unsupported_language_hints_are_rejected_with_supported_list(
     hint: str,
 ) -> None:
@@ -171,7 +172,8 @@ def test_unsupported_language_hints_are_rejected_with_supported_list(
     [
         ("French", None, "fr"),
         ("English", "en", "en"),
-        ("ar", None, "ar"),
+        ("Italian", None, "it"),
+        ("Arabic", "en", "en"),
         (" Russian ", "en", "en"),
         ("", "fr", "fr"),
         (None, "de", "de"),

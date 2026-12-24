@@ -95,16 +95,6 @@ def create_worker_app(
 
     register_secret(config.internal_token)
     configure_offline_environment()
-    worker_runtime: VllmRuntimeLike
-    if runtime is not None:
-        worker_runtime = runtime
-    else:
-        client = HttpVllmClient(
-            base_url=config.vllm_base_url,
-            model_name=config.model_id,
-            timeout=config.vllm_request_timeout_seconds,
-        )
-        worker_runtime = VllmRuntime(client)
 
     try:
         snapshot = validate_snapshot(config.model_path, adapter=config.adapter)
@@ -124,6 +114,36 @@ def create_worker_app(
         )
         raise
 
+    created_runtime = runtime is None
+    worker_runtime: VllmRuntimeLike
+    if runtime is not None:
+        worker_runtime = runtime
+    else:
+        client = HttpVllmClient(
+            base_url=config.vllm_base_url,
+            model_name=config.model_id,
+            timeout=config.vllm_request_timeout_seconds,
+        )
+        worker_runtime = VllmRuntime(client)
+
+    def close_created_runtime() -> None:
+        if not created_runtime:
+            return
+        try:
+            worker_runtime.close()
+        except Exception as close_exc:
+            logger.warning(
+                "worker startup runtime cleanup failed",
+                extra={
+                    "event": "worker.startup.runtime_close_failed",
+                    "component": COMPONENT,
+                    "worker_id": config.worker_id,
+                    "model_id": config.model_id,
+                    "adapter": config.adapter,
+                    "error": str(close_exc),
+                },
+            )
+
     logger.info(
         "worker waiting for internal vLLM readiness",
         extra={
@@ -140,6 +160,7 @@ def create_worker_app(
             timeout_seconds=config.vllm_startup_timeout_seconds
         )
     except WorkerError as exc:
+        close_created_runtime()
         logger.error(
             "worker startup vLLM readiness failed",
             extra={
@@ -155,6 +176,7 @@ def create_worker_app(
         )
         raise
     except Exception as exc:
+        close_created_runtime()
         startup_error = WorkerStartupError(
             f"internal vLLM server failed to become ready: {exc}"
         )
@@ -288,6 +310,7 @@ def create_worker_app(
                     "status_code": 500,
                     "duration_ms": duration_ms,
                     "error_code": "worker_failure",
+                    "chunk_count": getattr(request.state, "chunk_count", None),
                 },
             )
             raise
@@ -305,6 +328,7 @@ def create_worker_app(
             "duration_ms": duration_ms,
             "error_code": getattr(request.state, "error_code", None),
             "error_type": getattr(request.state, "error_type", None),
+            "chunk_count": getattr(request.state, "chunk_count", None),
         }
         log_level = (
             logging.ERROR
@@ -358,6 +382,7 @@ def create_worker_app(
         request.state.request_id = validate_request_id(body.request_id) or getattr(
             request.state, "request_id", resolve_request_id(None)
         )
+        request.state.chunk_count = len(body.chunks)
         if body.model.id != config.model_id:
             raise ModelMismatchError(
                 "model.id does not match the model loaded by this worker."

@@ -167,7 +167,7 @@ def test_adapter_forwards_options_and_normalizes_text_and_language() -> None:
         AdapterChunkResult(
             id="chunk-000", text="caf\u00e9 maison", language="fr"
         ),
-        AdapterChunkResult(id="chunk-001", text="", language="ar"),
+        AdapterChunkResult(id="chunk-001", text="", language="en"),
         AdapterChunkResult(id="chunk-002", text="plain", language="en"),
         AdapterChunkResult(id="chunk-003", text="raw", language="en"),
     ]
@@ -178,21 +178,27 @@ def test_adapter_forwards_options_and_normalizes_text_and_language() -> None:
 def test_adapter_response_language_preserves_none_when_no_hint_or_supported_result() -> None:
     runtime = FakeAdapterRuntime(
         {
-            "chunk-000": VllmTranscriptionResult(text="a", language="Arabic"),
+            "chunk-000": VllmTranscriptionResult(text="a", language="Italian"),
             "chunk-001": VllmTranscriptionResult(text="b", language="English"),
             "chunk-002": VllmTranscriptionResult(text="c", language="Russian"),
+            "chunk-003": VllmTranscriptionResult(text="d", language="Arabic"),
         }
     )
 
     results = VoxtralVllmAdapter().transcribe(
-        [make_chunk("chunk-000"), make_chunk("chunk-001"), make_chunk("chunk-002")],
+        [
+            make_chunk("chunk-000"),
+            make_chunk("chunk-001"),
+            make_chunk("chunk-002"),
+            make_chunk("chunk-003"),
+        ],
         runtime=runtime,
         language_hint=None,
         options=AdapterOptions(),
         default_batch_size=1,
     )
 
-    assert [result.language for result in results] == ["ar", "en", None]
+    assert [result.language for result in results] == ["it", "en", None, None]
 
 
 def test_adapter_empty_chunk_list_returns_empty_without_calling_runtime() -> None:
