@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -32,6 +33,12 @@ DEFAULT_OUTPUT = Path("dist/asr-offline-bundle")
 PYTHON_MINIMUM = "3.12"
 
 PACKAGE_VERSION = "0.1.0"
+IMAGE_ARCHIVE_COMPRESSION_LEVEL = 1
+IMAGE_EXPORT_PROGRESS_INTERVAL_SECONDS = 5.0
+
+
+def _print_flush(message: str) -> None:
+    print(message, flush=True)
 
 
 @dataclass(frozen=True)
@@ -357,14 +364,32 @@ def docker_build_commands(repo_root: Path) -> list[list[str]]:
     ]
 
 
-def export_image_archive(spec: ImageSpec, destination: Path, *, repo_root: Path) -> None:
-    """Stream ``docker save`` through gzip into the destination archive."""
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    minutes, remainder = divmod(total, 60)
+    if minutes:
+        return f"{minutes}m{remainder:02d}s"
+    return f"{remainder}s"
+
+
+def export_image_archive(
+    spec: ImageSpec,
+    destination: Path,
+    *,
+    repo_root: Path,
+    printer: Callable[[str], None] | None = None,
+    progress_interval_seconds: float = IMAGE_EXPORT_PROGRESS_INTERVAL_SECONDS,
+) -> None:
+    """Stream ``docker save`` through fast gzip into the destination archive."""
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(
         prefix=destination.name + ".", suffix=".tmp", dir=str(destination.parent)
     )
     temporary = Path(temporary_name)
+    started = time.monotonic()
+    if printer is not None:
+        printer(f"Exporting {spec.image} to {destination} ...")
     try:
         with temporary.open("wb") as raw_handle:
             try:
@@ -379,13 +404,30 @@ def export_image_archive(spec: ImageSpec, destination: Path, *, repo_root: Path)
             if process.stdout is None or process.stderr is None:
                 raise BundleError("failed to capture docker save output")
             uncompressed_bytes = 0
-            with gzip.GzipFile(fileobj=raw_handle, mode="wb", mtime=0) as compressed:
+            last_progress = started
+            with gzip.GzipFile(
+                fileobj=raw_handle,
+                mode="wb",
+                compresslevel=IMAGE_ARCHIVE_COMPRESSION_LEVEL,
+                mtime=0,
+            ) as compressed:
                 while True:
                     chunk = process.stdout.read(1024 * 1024)
                     if not chunk:
                         break
                     uncompressed_bytes += len(chunk)
                     compressed.write(chunk)
+                    now = time.monotonic()
+                    if (
+                        printer is not None
+                        and now - last_progress >= progress_interval_seconds
+                    ):
+                        printer(
+                            f"  {spec.image}: {format_bytes(uncompressed_bytes)} read, "
+                            f"{format_bytes(temporary.stat().st_size)} compressed "
+                            f"({_format_elapsed(now - started)} elapsed)"
+                        )
+                        last_progress = now
             stderr_bytes = process.stderr.read()
             returncode = process.wait()
         if returncode != 0:
@@ -398,7 +440,13 @@ def export_image_archive(spec: ImageSpec, destination: Path, *, repo_root: Path)
         if uncompressed_bytes == 0 or temporary.stat().st_size == 0:
             raise BundleError(f"docker save produced an empty archive for {spec.image}")
         temporary.replace(destination)
-    except Exception:
+        if printer is not None:
+            printer(
+                f"Exported {spec.image}: {format_bytes(uncompressed_bytes)} read, "
+                f"{format_bytes(destination.stat().st_size)} compressed in "
+                f"{_format_elapsed(time.monotonic() - started)}"
+            )
+    except BaseException:
         temporary.unlink(missing_ok=True)
         raise
 
@@ -501,9 +549,11 @@ def _write_manifest_and_checksums(
     return manifest
 
 
-def _default_image_provider(repo_root: Path) -> ImageProvider:
+def _default_image_provider(
+    repo_root: Path, printer: Callable[[str], None] | None = None
+) -> ImageProvider:
     def provider(spec: ImageSpec, destination: Path) -> None:
-        export_image_archive(spec, destination, repo_root=repo_root)
+        export_image_archive(spec, destination, repo_root=repo_root, printer=printer)
 
     return provider
 
@@ -525,6 +575,7 @@ def assemble_bundle(
     image_provider: ImageProvider | None = None,
     force: bool = False,
     build_metadata: dict[str, Any] | None = None,
+    printer: Callable[[str], None] | None = None,
 ) -> BundleResult:
     """Assemble and verify an offline bundle directory.
 
@@ -555,7 +606,7 @@ def assemble_bundle(
             else:
                 copy_file(source, output_dir / rel_destination, mode=0o644)
 
-        provider = image_provider or _default_image_provider(repo_root)
+        provider = image_provider or _default_image_provider(repo_root, printer)
         images_dir = output_dir / "images"
         images_dir.mkdir(parents=True, exist_ok=True)
         for spec in IMAGES:
@@ -773,7 +824,12 @@ def verify_bundle(
     return manifest
 
 
-def create_bundle_archive(bundle_dir: Path, archive_path: Path) -> None:
+def create_bundle_archive(
+    bundle_dir: Path,
+    archive_path: Path,
+    *,
+    printer: Callable[[str], None] | None = None,
+) -> None:
     """Pack a verified bundle directory into a tar or tar.gz archive."""
 
     bundle_dir = bundle_dir.resolve()
@@ -789,11 +845,28 @@ def create_bundle_archive(bundle_dir: Path, archive_path: Path) -> None:
         raise BundleError(
             f"unsupported archive extension for {archive_path}; use .tar, .tar.gz, or .tgz"
         )
-    with tarfile.open(archive_path, mode) as archive:
+    if printer is not None:
+        printer(f"Packing bundle archive {archive_path} ...")
+
+    def add_members(archive: tarfile.TarFile) -> None:
         for path in sorted(bundle_dir.rglob("*")):
             rel = path.relative_to(bundle_dir).as_posix()
             arcname = f"{bundle_dir.name}/{rel}"
             archive.add(path, arcname=arcname, recursive=False)
+
+    if mode == "w:gz":
+        with tarfile.open(
+            archive_path, "w:gz", compresslevel=IMAGE_ARCHIVE_COMPRESSION_LEVEL
+        ) as archive:
+            add_members(archive)
+    else:
+        with tarfile.open(archive_path, "w") as archive:
+            add_members(archive)
+    if printer is not None:
+        printer(
+            f"Bundle archive created: {archive_path} "
+            f"({format_bytes(archive_path.stat().st_size)})"
+        )
 
 
 def verify_bundle_archive(archive_path: Path) -> list[str]:
@@ -853,7 +926,7 @@ def build_offline_bundle_main(
     argv: Sequence[str] | None = None,
     *,
     repo_root: Path,
-    printer: Callable[[str], None] = print,
+    printer: Callable[[str], None] = _print_flush,
 ) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -931,9 +1004,10 @@ def build_offline_bundle_main(
                 "source_repository": "asr-server",
                 "image_count": len(IMAGES),
             },
+            printer=printer,
         )
         if archive is not None:
-            create_bundle_archive(result.output_dir, archive)
+            create_bundle_archive(result.output_dir, archive, printer=printer)
             verify_bundle_archive(archive)
         printer(f"Offline bundle assembled at {result.output_dir}")
         printer(f"Images: {len(IMAGES)} ({format_bytes(result.image_bytes)} compressed)")

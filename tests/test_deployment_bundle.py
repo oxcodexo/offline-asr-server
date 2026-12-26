@@ -106,8 +106,11 @@ def test_assemble_bundle_layout_manifest_checksums_and_archive(
         assert sha256_file(bundle / rel) == digest
 
     archive = tmp_path / "bundle.tar.gz"
-    create_bundle_archive(bundle, archive)
+    archive_lines: list[str] = []
+    create_bundle_archive(bundle, archive, printer=archive_lines.append)
     names = verify_bundle_archive(archive)
+    assert archive_lines[0].startswith("Packing bundle archive ")
+    assert archive_lines[-1].startswith("Bundle archive created: ")
     assert all(name.startswith("bundle/") for name in names)
     assert f"bundle/{BUNDLE_MANIFEST_NAME}" in names
     assert "bundle/images/asr_worker-vllm_0.35.0.tar.gz" in names
@@ -424,12 +427,23 @@ def test_export_image_archive_streams_docker_save_through_gzip(
 
     monkeypatch.setattr("asr_deploy.bundle.subprocess.Popen", fake_popen)
     destination = tmp_path / "images" / "gateway.tar.gz"
-    export_image_archive(IMAGES[0], destination, repo_root=ROOT)
+    lines: list[str] = []
+    export_image_archive(
+        IMAGES[0],
+        destination,
+        repo_root=ROOT,
+        printer=lines.append,
+        progress_interval_seconds=0,
+    )
     assert captured["args"] == ["docker", "save", IMAGES[0].image]
     assert captured["kwargs"]["cwd"] == str(ROOT)
     assert destination.read_bytes()[:2] == b"\x1f\x8b"
     assert gzip.decompress(destination.read_bytes()) == payload
     assert list(destination.parent.iterdir()) == [destination]
+    assert lines[0].startswith(f"Exporting {IMAGES[0].image} to ")
+    assert any("read," in line and "compressed" in line for line in lines[1:-1])
+    assert lines[-1].startswith(f"Exported {IMAGES[0].image}: ")
+    assert "compressed in " in lines[-1]
 
     def failing_popen(args: list[str], **kwargs: object) -> FakeProcess:
         return FakeProcess(b"", b"save failed badly", 3)

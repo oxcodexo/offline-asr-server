@@ -53,6 +53,11 @@ Useful options:
 - `--dry-run` — validate the source tree and print the exact Docker build/export
   plan and bundle layout without invoking Docker or writing files.
 
+Image exports and bundle archive packing use fast gzip compression (level 1) and print
+progress, including the current image, bytes read/compressed, and elapsed time. Exporting the
+multi-gigabyte worker images is CPU-bound and can still take several minutes; run the build in a
+persistent terminal (for example `tmux`) and let it finish rather than interrupting it.
+
 The resulting bundle layout is verified and checksummed:
 
 | Path | Purpose |
