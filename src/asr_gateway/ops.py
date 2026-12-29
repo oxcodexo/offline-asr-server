@@ -15,9 +15,11 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from asr_contracts.http import resolve_request_id
 from asr_contracts.supervisor import WORKER_STATES
+from asr_gateway.catalog import CatalogService
 from asr_gateway.config import Settings
+from asr_gateway.control_store import CONTROL_DATABASE_NAME, ControlStore
 from asr_gateway.job_store import JOBS_DATABASE_NAME, JobStore
-from asr_gateway.manifest import ManifestError, load_manifest
+from asr_gateway.manifest import ModelRegistry
 from asr_gateway.metrics import Metrics
 from asr_gateway.observability import RecentErrorStore
 from asr_gateway.request_context import request_log_extra
@@ -35,6 +37,8 @@ def create_ops_app(
     schedulers: SchedulerRegistry | None = None,
     job_store: JobStore | None = None,
     recent_errors: RecentErrorStore | None = None,
+    control_store: ControlStore | None = None,
+    catalog_service: CatalogService | None = None,
 ) -> FastAPI:
     gateway_state = getattr(worker_router, "gateway_state", None)
     if metrics is None and gateway_state is not None:
@@ -45,6 +49,14 @@ def create_ops_app(
         job_store = getattr(gateway_state, "job_store", None)
     if recent_errors is None and gateway_state is not None:
         recent_errors = getattr(gateway_state, "recent_errors", None)
+    if control_store is None and gateway_state is not None:
+        control_store = getattr(gateway_state, "control_store", None)
+    if catalog_service is None and gateway_state is not None:
+        catalog_service = getattr(gateway_state, "catalog_service", None)
+    if control_store is None:
+        control_store = ControlStore(
+            settings.state_directory / CONTROL_DATABASE_NAME
+        )
     if metrics is None:
         metrics = Metrics()
 
@@ -61,6 +73,8 @@ def create_ops_app(
     app.state.schedulers = schedulers
     app.state.job_store = job_store
     app.state.recent_errors = recent_errors
+    app.state.control_store = control_store
+    app.state.catalog_service = catalog_service
 
     @app.middleware("http")
     async def ops_request_context(
@@ -100,7 +114,18 @@ def create_ops_app(
     async def readyz() -> JSONResponse:
         state_ok = _state_directory_ready(settings.state_directory)
         database_ok = _database_ready(settings, job_store)
-        manifest_ok = _manifest_ready(settings)
+        control_database_ok = _control_database_ready(control_store)
+        catalog_sync_ok = True
+        catalog_sync_detail = "ok"
+        if catalog_service is not None:
+            sync_state = catalog_service.sync_state
+            if not sync_state.synchronized:
+                catalog_sync_ok = False
+                catalog_sync_detail = (
+                    "unsynchronized"
+                    if sync_state.last_error is None
+                    else "unsynchronized: " + sync_state.last_error
+                )
         try:
             control_plane = await worker_router.control_plane_readiness()
             control_plane_detail = control_plane.detail
@@ -111,10 +136,17 @@ def create_ops_app(
         checks = {
             "state": "ok" if state_ok else "unavailable",
             "database": "ok" if database_ok else "unavailable",
-            "manifest": "ok" if manifest_ok else "unavailable",
+            "control_database": "ok" if control_database_ok else "unavailable",
+            "catalog_sync": catalog_sync_detail,
             "control_plane": control_plane_detail,
         }
-        if state_ok and database_ok and manifest_ok and control_plane_ready:
+        if (
+            state_ok
+            and database_ok
+            and control_database_ok
+            and catalog_sync_ok
+            and control_plane_ready
+        ):
             return JSONResponse(
                 status_code=200,
                 content={"status": "ok", "checks": checks},
@@ -168,17 +200,11 @@ def _database_ready(settings: Settings, job_store: JobStore | None) -> bool:
         return False
 
 
-def _manifest_ready(settings: Settings) -> bool:
-    manifest = settings.manifest
-    if manifest is None:
-        return False
+def _control_database_ready(control_store: ControlStore) -> bool:
     try:
-        reloaded = load_manifest(
-            settings.gateway.manifest.path, log_warnings=False
-        )
-    except (ManifestError, OSError):
+        return bool(control_store.health())
+    except Exception:
         return False
-    return reloaded == manifest
 
 
 def _job_counts(
@@ -191,10 +217,20 @@ def _job_counts(
         return None
 
 
+def _enabled_model_ids(
+    settings: Settings, worker_router: WorkerRouter
+) -> list[str]:
+    gateway_state = getattr(worker_router, "gateway_state", None)
+    registry = getattr(gateway_state, "registry", None)
+    if isinstance(registry, ModelRegistry):
+        return [model.id for model in registry.enabled_models]
+    return [model.id for model in settings.manifest.models if model.enabled]
+
+
 async def _worker_states(
     settings: Settings, worker_router: WorkerRouter
 ) -> dict[str, str]:
-    enabled_ids = [model.id for model in settings.manifest.models if model.enabled]
+    enabled_ids = _enabled_model_ids(settings, worker_router)
     states = {model_id: "stopped" for model_id in enabled_ids}
     if not enabled_ids:
         return states

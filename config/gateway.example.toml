@@ -2,6 +2,10 @@
 #
 # Relative paths resolve against the directory containing this file.
 
+# Public FastAPI docs (/docs, /redoc, /openapi.json) are disabled by default.
+# The admin UI serves the API catalog at /admin; set true only if needed.
+expose_docs = false
+
 [server]
 host = "0.0.0.0"
 port = 8080
@@ -67,3 +71,17 @@ speech_pad_ms = 30
 
 [manifest]
 path = "models.toml"
+
+# Optional admin UI/session controls. The admin UI at /admin and /v1/admin API
+# are enabled only when config/secrets.toml contains an [admin] table; the
+# launcher generates one on first secret creation. Behind a TLS reverse proxy,
+# set cookie_secure = true and list the proxy addresses in trusted_proxies.
+[admin]
+cookie_secure = false
+trusted_proxies = []
+session_idle_seconds = 1800
+session_absolute_seconds = 28800
+login_max_failures = 5
+login_window_seconds = 900
+audit_retention_days = 90
+audit_max_rows = 10000

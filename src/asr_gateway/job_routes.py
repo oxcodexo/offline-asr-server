@@ -24,7 +24,7 @@ from asr_gateway.ingest import (
     validate_job_audio_duration,
 )
 from asr_gateway.job_manager import job_work_directory
-from asr_gateway.job_store import JobRecord, JobStatus
+from asr_gateway.job_store import JobRecord, JobStatus, JobStore
 from asr_gateway.request_context import (
     get_job_manager,
     get_job_store,
@@ -96,6 +96,16 @@ def serialize_job(job: JobRecord) -> dict[str, Any]:
         "result": job.result,
         "error": error,
     }
+
+
+def _job_for_principal(
+    store: JobStore, job_id: str, principal: ApiPrincipal
+) -> JobRecord | None:
+    if principal.key_id is not None:
+        return store.get_job_for_key(
+            job_id, owner_key_id=principal.key_id, fallback_label=principal.label
+        )
+    return store.get_job_for_owner(job_id, principal.label)
 
 
 def _job_not_found() -> ApiError:
@@ -219,6 +229,7 @@ def register_job_routes(v1: APIRouter) -> None:
             record = store.create_job(
                 job_id=job_id,
                 owner=principal.label,
+                owner_key_id=principal.key_id,
                 model=resolved_model.id,
                 language=language_hint,
                 adapter_options=adapter_options,
@@ -279,13 +290,23 @@ def register_job_routes(v1: APIRouter) -> None:
                 model_filter = resolved.id if resolved is not None else stripped
             else:
                 model_filter = ""
-        records, total = store.list_jobs(
-            owner=principal.label,
-            status=status_filter,
-            model=model_filter,
-            limit=limit,
-            offset=offset,
-        )
+        if principal.key_id is not None:
+            records, total = store.list_jobs(
+                owner_key_id=principal.key_id,
+                owner_label=principal.label,
+                status=status_filter,
+                model=model_filter,
+                limit=limit,
+                offset=offset,
+            )
+        else:
+            records, total = store.list_jobs(
+                owner=principal.label,
+                status=status_filter,
+                model=model_filter,
+                limit=limit,
+                offset=offset,
+            )
         return {
             "object": "list",
             "data": [serialize_job(record) for record in records],
@@ -302,7 +323,7 @@ def register_job_routes(v1: APIRouter) -> None:
         principal: Annotated[ApiPrincipal, Depends(require_api_key)],
     ) -> dict[str, Any]:
         request.state.job_id = job_id
-        record = get_job_store(request).get_job_for_owner(job_id, principal.label)
+        record = _job_for_principal(get_job_store(request), job_id, principal)
         if record is None:
             raise _job_not_found()
         return serialize_job(record)
@@ -316,9 +337,13 @@ def register_job_routes(v1: APIRouter) -> None:
         request.state.job_id = job_id
         settings = get_settings(request)
         manager = get_job_manager(request)
-        outcome = get_job_store(request).cancel_job(
+        store = get_job_store(request)
+        if _job_for_principal(store, job_id, principal) is None:
+            raise _job_not_found()
+        outcome = store.cancel_job(
             job_id,
-            owner=principal.label,
+            owner=None if principal.key_id is not None else principal.label,
+            owner_key_id=principal.key_id,
             now=manager.now(),
             retention_seconds=settings.gateway.jobs.retention_seconds,
         )
@@ -340,12 +365,16 @@ def register_job_routes(v1: APIRouter) -> None:
         request.state.job_id = job_id
         manager = get_job_manager(request)
         store = get_job_store(request)
-        record = store.get_job_for_owner(job_id, principal.label)
+        record = _job_for_principal(store, job_id, principal)
         if record is None:
             raise _job_not_found()
         await manager.abort_job(job_id)
         manager.discard_job_directory(job_id)
-        deleted = store.delete_job(job_id, owner=principal.label)
+        deleted = store.delete_job(
+            job_id,
+            owner=None if principal.key_id is not None else principal.label,
+            owner_key_id=principal.key_id,
+        )
         if deleted is None:
             raise _job_not_found()
         return Response(status_code=204)

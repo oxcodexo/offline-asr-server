@@ -16,6 +16,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from asr_contracts.http import parse_bearer_token, resolve_request_id
 from asr_contracts.supervisor import (
+    CatalogSyncRequest,
+    CatalogSyncResponse,
     EnsureWorkerRequest,
     EnsureWorkerResponse,
     ReleaseWorkerRequest,
@@ -28,8 +30,9 @@ from asr_contracts.supervisor import (
     SupervisorWorkerList,
     SupervisorWorkerStatus,
 )
+from asr_gateway.manifest import Manifest, ManifestError, validate_manifest
 from asr_logging import register_secret
-from asr_supervisor.config import SupervisorConfig
+from asr_supervisor.config import ConfigError, SupervisorConfig
 from asr_supervisor.docker import DockerClient, HttpDockerClient
 from asr_supervisor.health import (
     DockerWorkerAddressResolver,
@@ -222,6 +225,29 @@ def create_supervisor_app(
             content=readiness.model_dump(mode="json"),
         )
 
+    @app.post(
+        "/v1/catalog",
+        response_model=CatalogSyncResponse,
+        dependencies=[Depends(require_internal_token)],
+    )
+    async def sync_catalog(body: CatalogSyncRequest) -> CatalogSyncResponse:
+        try:
+            manifest = Manifest.model_validate(body.manifest)
+            validate_manifest(manifest)
+            _validate_catalog_images(config, manifest)
+        except (ManifestError, ConfigError) as exc:
+            raise SupervisorHttpError(
+                422,
+                str(exc),
+                code="invalid_catalog",
+            ) from None
+        enabled_ids = await manager.apply_catalog(manifest)
+        return CatalogSyncResponse(
+            generation=body.generation,
+            accepted=True,
+            enabled_models=enabled_ids,
+        )
+
     @app.get(
         "/v1/workers",
         response_model=SupervisorWorkerList,
@@ -314,6 +340,15 @@ def create_supervisor_app(
         return status
 
     return app
+
+
+def _validate_catalog_images(config: SupervisorConfig, manifest: Manifest) -> None:
+    for entry in manifest.models:
+        if entry.enabled and config.settings.image_for_adapter(entry.adapter) is None:
+            raise ConfigError(
+                f"enabled model {entry.id!r} uses adapter {entry.adapter!r}, "
+                "which has no image in the supervisor [docker.images] allowlist"
+            )
 
 
 __all__ = ["SupervisorHttpError", "create_supervisor_app"]

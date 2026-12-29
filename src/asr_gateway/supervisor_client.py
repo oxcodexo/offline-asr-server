@@ -10,6 +10,7 @@ import httpx
 from pydantic import ValidationError
 
 from asr_contracts.supervisor import (
+    CatalogSyncResponse,
     EnsureWorkerResponse,
     SupervisorReadiness,
     SupervisorWorkerList,
@@ -19,6 +20,14 @@ from asr_contracts.supervisor import (
 
 class SupervisorUnavailable(Exception):
     """The supervisor could not be reached or returned an invalid response."""
+
+
+class SupervisorCatalogRejected(Exception):
+    """The supervisor rejected the pushed catalog."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
 
 
 class WorkerStartupFailed(Exception):
@@ -145,6 +154,53 @@ class SupervisorClient:
             raise SupervisorUnavailable(
                 f"supervisor release failed with HTTP {response.status_code}"
             )
+
+    async def sync_catalog(
+        self,
+        generation: int,
+        manifest: dict[str, Any],
+        *,
+        reason: str | None = None,
+        request_id: str | None = None,
+    ) -> CatalogSyncResponse:
+        response = await self._request(
+            "POST",
+            "/v1/catalog",
+            request_id=request_id,
+            timeout=min(self._request_timeout_seconds, 60.0),
+            json_body={
+                "generation": generation,
+                "manifest": manifest,
+                "reason": reason,
+            },
+        )
+        if response.status_code == 200:
+            try:
+                payload = CatalogSyncResponse.model_validate(response.json())
+            except (ValueError, ValidationError) as exc:
+                raise SupervisorUnavailable(
+                    "supervisor returned an invalid catalog sync response"
+                ) from exc
+            if payload.generation != generation:
+                raise SupervisorUnavailable(
+                    "supervisor catalog sync response generation did not match"
+                )
+            return payload
+        if response.status_code == 422:
+            raise SupervisorCatalogRejected(
+                _error_message(response) or "supervisor rejected the model catalog"
+            )
+        if response.status_code in (401, 403):
+            raise SupervisorUnavailable("supervisor rejected the gateway internal token")
+        if response.status_code >= 500:
+            raise SupervisorUnavailable(
+                _error_message(response)
+                or f"supervisor catalog sync failed with HTTP {response.status_code}"
+            )
+        raise SupervisorUnavailable(
+            _error_message(response)
+            or f"supervisor catalog sync failed with HTTP {response.status_code}"
+        )
 
     async def list_workers(self, request_id: str | None = None) -> list[SupervisorWorkerStatus]:
         response = await self._request(
@@ -321,6 +377,7 @@ def _retry_after(response: httpx.Response) -> int:
 
 __all__ = [
     "ControlPlaneHealth",
+    "SupervisorCatalogRejected",
     "SupervisorClient",
     "SupervisorUnavailable",
     "WorkerRoute",

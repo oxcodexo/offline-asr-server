@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}API Reference — ASR Gateway Admin{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>API Reference</h1>
+    <p class="muted">Full gateway, admin, ops, supervisor, and worker HTTP contract. Examples use <code>BASE_URL</code>, <code>OPS_BASE_URL</code>, <code>ASR_API_KEY</code>, and <code>ASR_ADMIN_KEY</code>.</p>
+  </div>
+</div>
+
+<section class="panel">
+  <h2>Authentication</h2>
+  <dl class="kv">
+    {% for name, description in catalog.auth.items() %}
+    <dt>{{ name }}</dt><dd>{{ description }}</dd>
+    {% endfor %}
+  </dl>
+  <h3>Live model IDs</h3>
+  <div class="chip-row">
+    {% for model in catalog.live.models %}
+    <span class="chip"><code>{{ model.id }}</code> · {{ model.status }}</span>
+    {% endfor %}
+  </div>
+  <p class="muted small">{{ catalog.live.api_key_count }} managed API key(s). Public <code>/docs</code>, <code>/redoc</code>, and <code>/openapi.json</code> are disabled by default.</p>
+</section>
+
+{% for group in catalog.groups %}
+<section class="panel" id="group-{{ group.id }}">
+  <div class="panel-head">
+    <h2>{{ group.title }}</h2>
+    <span class="muted">{{ group.description }}</span>
+  </div>
+  <div class="endpoint-list">
+    {% for endpoint in group.endpoints %}
+    <details class="endpoint" {{ "open" if loop.first and group.id in ["public", "admin"] else "" }}>
+      <summary>
+        <span class="method method-{{ endpoint.method|lower }}">{{ endpoint.method }}</span>
+        <code>{{ endpoint.path }}</code>
+        <span class="endpoint-summary">{{ endpoint.summary }}</span>
+        <span class="muted small">{{ endpoint.auth }}</span>
+      </summary>
+      {% if endpoint.description %}<p>{{ endpoint.description }}</p>{% endif %}
+      {% if endpoint.request %}
+      <h4>Request</h4>
+      <pre><code>{{ endpoint.request|tojson(indent=2) }}</code></pre>
+      {% endif %}
+      {% if endpoint.curl %}
+      <h4>curl example</h4>
+      <pre><code>{{ endpoint.curl }}</code></pre>
+      {% endif %}
+      {% if endpoint.notes %}
+      <ul class="notes">{% for note in endpoint.notes %}<li>{{ note }}</li>{% endfor %}</ul>
+      {% endif %}
+    </details>
+    {% endfor %}
+  </div>
+</section>
+{% endfor %}
+{% endblock %}

@@ -1,0 +1,67 @@
+<section class="cards" aria-label="Overview summary">
+  <article class="card">
+    <h2>Models</h2>
+    <p class="big">{{ overview.models.enabled }} <span class="muted">/ {{ overview.models.total }} enabled</span></p>
+    <p class="muted">{{ overview.models.disabled }} disabled · {{ overview.models.not_in_toml }} not in TOML</p>
+    <a href="/admin/models">Manage models</a>
+  </article>
+  <article class="card">
+    <h2>API Keys</h2>
+    <p class="big">{{ overview.keys.active }} <span class="muted">active</span></p>
+    <p class="muted">{{ overview.keys.rotation_grace }} rotating · {{ overview.keys.expired }} expired · {{ overview.keys.revoked }} revoked</p>
+    <a href="/admin/keys">Manage keys</a>
+  </article>
+  <article class="card">
+    <h2>Jobs</h2>
+    <p class="big">{{ overview.jobs.total }} <span class="muted">stored</span></p>
+    <p class="muted">{{ overview.jobs.queued }} queued · {{ overview.jobs.running }} running · {{ overview.jobs.failed }} failed · {{ overview.jobs.cancelled }} cancelled</p>
+    <a href="/admin/jobs">Inspect jobs</a>
+  </article>
+  <article class="card">
+    <h2>Catalog sync</h2>
+    <p class="big">
+      {% if overview.catalog.sync.synchronized %}
+      <span class="status status-ok">Synchronized</span>
+      {% else %}
+      <span class="status status-error">Unsynchronized</span>
+      {% endif %}
+    </p>
+    <p class="muted">Generation {{ overview.catalog.generation }} · GPU oversubscription {{ "on" if overview.catalog.allow_gpu_oversubscription else "off" }}</p>
+    {% if overview.catalog.sync.last_error %}<p class="error-text">{{ overview.catalog.sync.last_error }}</p>{% endif %}
+  </article>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Runtime workers</h2>
+    <span class="muted">
+      {% if overview.supervisor.available %}Supervisor available{% else %}Supervisor unavailable: {{ overview.supervisor.error }}{% endif %}
+    </span>
+  </div>
+  {% if overview.runtime %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Model</th><th>State</th><th>Adapter</th><th>Leases</th><th>Queue</th><th>In-flight</th><th>Last error</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in overview.runtime %}
+        <tr>
+          <td><code>{{ item.model_id }}</code></td>
+          <td><span class="status status-{{ item.state }}">{{ item.state }}</span></td>
+          <td>{{ item.adapter }}</td>
+          <td>{{ item.active_leases }}</td>
+          <td>{{ item.queue_depth.sync }} sync / {{ item.queue_depth.async }} async</td>
+          <td>{{ item.in_flight }}</td>
+          <td>{{ item.last_error or "—" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted empty">No enabled models.</p>
+  {% endif %}
+</section>

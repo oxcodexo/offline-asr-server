@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}Jobs — ASR Gateway Admin{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Jobs</h1>
+    <p class="muted">All asynchronous jobs across keys and models. Transcript bodies are not shown here.</p>
+  </div>
+</div>
+
+<section class="panel">
+  <form method="get" action="/admin/jobs" class="filters">
+    <label>Status
+      <select name="status">
+        <option value="">All</option>
+        {% for value in ["queued", "running", "succeeded", "failed", "cancelled"] %}
+        <option value="{{ value }}" {{ "selected" if filters.status == value else "" }}>{{ value }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Model
+      <input name="model" type="text" value="{{ filters.model }}" placeholder="model ID or alias">
+    </label>
+    <label>Owner label
+      <input name="owner" type="text" value="{{ filters.owner }}" placeholder="API key label">
+    </label>
+    <button type="submit" class="btn">Filter</button>
+    <a class="btn" href="/admin/jobs">Reset</a>
+  </form>
+  <div class="summary-row">
+    {% for name in ["queued", "running", "succeeded", "failed", "cancelled"] %}
+    <span class="chip">{{ name }}: {{ summary.by_status.get(name, 0) }}</span>
+    {% endfor %}
+    <span class="muted">total matching: {{ total }}</span>
+  </div>
+</section>
+
+<section class="panel">
+  {% if jobs %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Job</th><th>Status</th><th>Model</th><th>Owner</th><th>Progress</th><th>Created</th><th>Error</th><th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for job in jobs %}
+        <tr>
+          <td>
+            <code>{{ job.id }}</code>
+            {% if job.duration_seconds %}<div class="muted small">{{ "%.2f"|format(job.duration_seconds) }}s audio</div>{% endif %}
+          </td>
+          <td>
+            <span class="status status-{{ job.status }}">{{ job.status }}</span>
+            {% if job.cancel_requested %}<div class="muted small">cancel requested</div>{% endif %}
+          </td>
+          <td><code>{{ job.model }}</code></td>
+          <td class="small">
+            {{ job.owner }}
+            {% if job.owner_key_id %}<div class="muted"><code>{{ job.owner_key_id }}</code></div>{% endif %}
+          </td>
+          <td>{{ job.progress.completed_chunks }}/{{ job.progress.total_chunks }}</td>
+          <td class="small">{{ job.created_at|ts }}</td>
+          <td class="small">{% if job.error %}<span class="error-text">{{ job.error.code }}</span>{% else %}—{% endif %}</td>
+          <td class="actions">
+            {% if job.status in ["queued", "running"] %}
+            <form method="post" action="/admin/jobs/{{ job.id|urlencode }}/cancel" class="inline">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-small" data-confirm="Cancel this job?">Cancel</button>
+            </form>
+            {% endif %}
+            <form method="post" action="/admin/jobs/{{ job.id|urlencode }}/delete" class="inline">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-small btn-danger" data-confirm="Delete this job permanently?">Delete</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if has_more or offset > 0 %}
+  <div class="pager">
+    {% if offset > 0 %}
+    <a class="btn btn-small" href="/admin/jobs?{{ prev_query }}">Previous</a>
+    {% endif %}
+    {% if has_more %}
+    <a class="btn btn-small" href="/admin/jobs?{{ next_query }}">Next</a>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% else %}
+  <p class="muted empty">No jobs match these filters.</p>
+  {% endif %}
+</section>
+{% endblock %}

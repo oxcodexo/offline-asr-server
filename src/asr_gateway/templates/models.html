@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% block title %}Models — ASR Gateway Admin{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Models</h1>
+    <p class="muted">Model definitions come from <code>models.toml</code> imports; enablement lives in the control database.</p>
+  </div>
+</div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Model catalog</h2>
+    <span class="muted">{{ models|length }} model(s) · generation {{ generation }}</span>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Model</th><th>Status</th><th>Adapter</th><th>Route</th><th>Runtime</th><th>Flags</th><th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for model in models %}
+        <tr>
+          <td>
+            <strong><code>{{ model.id }}</code></strong>
+            {% if model.aliases %}<div class="muted small">Aliases: {{ model.aliases|join(", ") }}</div>{% endif %}
+          </td>
+          <td>
+            <span class="status status-{{ model.status }}">{{ model.status }}</span>
+            {% if model.not_in_toml %}<div><span class="badge badge-warn">not in TOML</span></div>{% endif %}
+            {% if model.transitioning %}<div class="muted small">Draining active jobs…</div>{% endif %}
+          </td>
+          <td>{{ model.adapter or "—" }}</td>
+          <td>
+            {% if model.worker_url %}<code>{{ model.worker_url }}</code>
+            {% else %}<span class="muted">supervisor</span>{% endif %}
+          </td>
+          <td>
+            {% set runtime = runtime_by_model.get(model.id) %}
+            {% if runtime %}
+              <span class="status status-{{ runtime.state }}">{{ runtime.state }}</span>
+              {% if runtime.last_error %}<div class="error-text small">{{ runtime.last_error }}</div>{% endif %}
+            {% else %}
+              <span class="muted">{{ "disabled" if not model.enabled else "not loaded" }}</span>
+            {% endif %}
+          </td>
+          <td class="small">
+            <div>preload: {{ "yes" if model.preload else "no" }}</div>
+            <div>GPUs: {{ model.gpu_ids|join(", ") if model.gpu_ids else "—" }}</div>
+            <div>concurrency: {{ model.worker_concurrency or "—" }}</div>
+            <div>source enabled: {{ "yes" if model.source_enabled else "no" }}</div>
+          </td>
+          <td class="actions">
+            {% if not model.enabled %}
+            <form method="post" action="/admin/models/{{ model.id|urlencode }}/enable" class="inline">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-small btn-primary">Enable</button>
+            </form>
+            {% else %}
+            <form method="post" action="/admin/models/{{ model.id|urlencode }}/disable" class="inline">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-small" data-confirm="Disable this model after draining active work?">Disable</button>
+            </form>
+            <form method="post" action="/admin/models/{{ model.id|urlencode }}/force-stop" class="inline">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-small btn-danger" data-confirm="Force-stop cancels all active and queued jobs for this model. Continue?">Force stop</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Import <code>models.toml</code></h2>
+  </div>
+  <p class="muted">
+    Imports merge by model ID: new definitions are added, changed fields updated, and existing
+    definitions missing from the TOML are retained and marked “not in TOML”.
+    UI enable/disable toggles are preserved unless <em>Apply enabled flags from TOML</em> is checked.
+    Invalid manifests are blocked before any changes are applied.
+  </p>
+  <form method="post" action="/admin/models/import/preview" enctype="multipart/form-data" class="stack form-narrow">
+    <label for="manifest-file">Manifest file</label>
+    <input id="manifest-file" type="file" name="file" accept=".toml,text/plain">
+    <label for="manifest-toml">Or paste TOML</label>
+    <textarea id="manifest-toml" name="toml" rows="10" placeholder="[[models]]&#10;id = &quot;...&quot;&#10;adapter = &quot;...&quot;"></textarea>
+    <label class="checkbox">
+      <input type="checkbox" name="apply_toggles" value="true">
+      Apply enabled flags from TOML (otherwise preserve UI toggles)
+    </label>
+    <button type="submit" class="btn btn-primary">Preview import</button>
+  </form>
+</section>
+{% endblock %}

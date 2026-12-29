@@ -222,9 +222,14 @@ class ModelRegistry:
     """Resolves enabled models by public ID or alias. There is no default model."""
 
     def __init__(self, models: list[ModelEntry]) -> None:
-        self._entries = models
+        self._entries: list[ModelEntry] = []
         self._by_reference: dict[str, ModelEntry] = {}
-        for entry in models:
+        self.replace_models(models)
+
+    def replace_models(self, models: list[ModelEntry]) -> None:
+        self._entries = list(models)
+        self._by_reference = {}
+        for entry in self._entries:
             if not entry.enabled:
                 continue
             self._by_reference[entry.id] = entry
@@ -232,11 +237,23 @@ class ModelRegistry:
                 self._by_reference[alias] = entry
 
     @property
+    def entries(self) -> list[ModelEntry]:
+        return list(self._entries)
+
+    @property
     def enabled_models(self) -> list[ModelEntry]:
         return [entry for entry in self._entries if entry.enabled]
 
     def resolve(self, reference: str) -> ModelEntry | None:
         return self._by_reference.get(reference)
+
+    def resolve_for_processing(self, reference: str) -> ModelEntry | None:
+        """Resolve definitions even when disabled, for draining accepted jobs."""
+
+        for entry in self._entries:
+            if reference == entry.id or reference in entry.aliases:
+                return entry
+        return None
 
 
 def _require_number(value: Any, field_name: str) -> float:

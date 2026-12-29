@@ -16,7 +16,7 @@ from asr_contracts.supervisor import (
     SupervisorWorkerStatus,
     WorkerState,
 )
-from asr_gateway.manifest import ADAPTERS, ModelEntry, ModelRegistry
+from asr_gateway.manifest import ADAPTERS, Manifest, ModelEntry, ModelRegistry
 from asr_supervisor.config import SupervisorConfig
 from asr_supervisor.docker import (
     LABEL_MANAGED,
@@ -273,6 +273,81 @@ class WorkerManager:
                         model_id, "worker startup was cancelled"
                     ) from None
                 raise
+
+    async def apply_catalog(self, manifest: Manifest) -> list[str]:
+        """Reconcile workers with a new validated model catalog.
+
+        Disabled, removed, or changed models are drained and stopped before the
+        new registry is installed. New or changed preload models are started.
+        """
+
+        desired = {
+            entry.id: entry
+            for entry in manifest.models
+            if entry.enabled
+        }
+        async with self._lock:
+            snapshot = list(self._records.values())
+        to_remove: list[_WorkerRecord] = []
+        for record in snapshot:
+            model_id = record.model.id
+            wanted = desired.get(model_id)
+            if wanted is None or wanted != record.model:
+                to_remove.append(record)
+        for record in to_remove:
+            # A stop may already be in flight from maintenance or admin action.
+            try:
+                async with self._lock:
+                    stop_task = self._stop_tasks.get(record.model.id)
+                if stop_task is None:
+                    stop_task = await self._schedule_stop(
+                        record, request_id=None, reason="catalog_sync"
+                    )
+                await asyncio.shield(stop_task)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "worker.catalog_stop_failed",
+                    extra={
+                        "event": "worker.catalog_stop_failed",
+                        "component": COMPONENT,
+                        "model_id": record.model.id,
+                    },
+                )
+                raise
+
+        new_records: dict[str, _WorkerRecord] = {}
+        unchanged_ids = {
+            record.model.id
+            for record in snapshot
+            if record.model.id in desired
+            and desired[record.model.id] == record.model
+            and record not in to_remove
+        }
+        async with self._lock:
+            for record in snapshot:
+                if record.model.id in unchanged_ids:
+                    new_records[record.model.id] = record
+            for model_id, entry in desired.items():
+                if model_id in new_records:
+                    continue
+                runtime = ADAPTERS[entry.adapter].runtime
+                new_records[model_id] = _WorkerRecord(
+                    model=entry,
+                    worker_id=worker_id_for(self._settings.docker.stack_id, model_id),
+                    runtime=runtime,
+                )
+            self._registry = ModelRegistry(manifest.models)
+            self._records = new_records
+        started_ids: list[str] = []
+        for model_id, entry in desired.items():
+            if model_id not in unchanged_ids and entry.preload:
+                await self._schedule_start(
+                    new_records[model_id], request_id=None, reason="preload"
+                )
+            started_ids.append(model_id)
+        return started_ids
 
     async def stop_worker(
         self, reference: str, *, request_id: str | None = None

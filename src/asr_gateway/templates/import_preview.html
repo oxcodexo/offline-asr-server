@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}Import preview — ASR Gateway Admin{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Import preview</h1>
+    <p class="muted">Nothing has been applied yet. Review the merge diff and validation result.</p>
+  </div>
+  <a class="btn" href="/admin/models">Back to models</a>
+</div>
+
+{% if preview.valid %}
+<div class="notice notice-ok">Manifest is valid and ready to apply.</div>
+{% else %}
+<div class="notice notice-error">
+  <strong>Manifest is invalid and cannot be applied.</strong>
+  <ul>{% for error in preview.errors %}<li>{{ error }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+{% if preview.warnings %}
+<div class="notice notice-warning">
+  <strong>Warnings</strong>
+  <ul>{% for warning in preview.warnings %}<li>{{ warning }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+
+<section class="cards">
+  <article class="card"><h2>Added</h2><p class="big">{{ preview.added|length }}</p><p class="muted">{{ preview.added|join(", ") or "—" }}</p></article>
+  <article class="card"><h2>Updated</h2><p class="big">{{ preview.updated|length }}</p><p class="muted">{{ preview.updated|map(attribute="id")|join(", ") or "—" }}</p></article>
+  <article class="card"><h2>Unchanged</h2><p class="big">{{ preview.unchanged|length }}</p><p class="muted">{{ preview.unchanged|join(", ") or "—" }}</p></article>
+  <article class="card"><h2>Not in TOML (retained)</h2><p class="big">{{ preview.removed_from_toml|length }}</p><p class="muted">{{ preview.removed_from_toml|join(", ") or "—" }}</p></article>
+</section>
+
+{% if preview.updated %}
+<section class="panel">
+  <h2>Changed fields</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Model</th><th>Fields</th><th>Enabled toggle</th></tr></thead>
+      <tbody>
+        {% for item in preview.updated %}
+        <tr>
+          <td><code>{{ item.id }}</code></td>
+          <td>{{ item.fields|join(", ") or "—" }}</td>
+          <td>
+            {% if item.enabled %}{{ item.enabled.from }} → {{ item.enabled.to }}
+            {% else %}<span class="muted">unchanged</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2>Resulting catalog</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Model</th><th>Status after apply</th><th>Adapter</th><th>In TOML</th></tr></thead>
+      <tbody>
+        {% for model in preview.models %}
+        <tr>
+          <td><code>{{ model.id }}</code></td>
+          <td><span class="status status-{{ model.status }}">{{ model.status }}</span></td>
+          <td>{{ model.adapter or "—" }}</td>
+          <td>{{ "yes" if model.in_toml else "no" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{% if preview.valid %}
+<section class="panel">
+  <h2>Apply import</h2>
+  <form method="post" action="/admin/models/import/apply" class="stack">
+    <textarea name="toml" hidden>{{ toml_text }}</textarea>
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    {% if apply_toggles %}<input type="hidden" name="apply_toggles" value="true">{% endif %}
+    <p class="muted">Applying pushes the validated catalog to the supervisor before committing. If the supervisor is unavailable, the import fails without changing state.</p>
+    <button type="submit" class="btn btn-primary" data-confirm="Apply this model catalog import?">Apply import</button>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

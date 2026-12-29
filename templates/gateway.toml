@@ -1,0 +1,83 @@
+# Copy this file to gateway.toml and adjust paths and limits.
+#
+# Relative paths resolve against the directory containing this file.
+
+[server]
+host = "0.0.0.0"
+port = @API_PORT@
+
+# Operations probes (/healthz liveness, /readyz readiness) are served only on
+# this listener. In Docker Compose the process listens on 0.0.0.0 inside the
+# container, while the host port mapping binds only to 127.0.0.1 at the
+# configured ops port.
+[ops]
+host = "127.0.0.1"
+port = @OPS_PORT@
+
+[state]
+directory = "@STACK_ROOT@/state"
+
+[limits]
+sync_max_duration_seconds = 120
+# Maximum time a synchronous request waits for its model, including cold
+# start and queue wait. Exceeding it returns 503 with Retry-After.
+sync_max_wait_seconds = 300
+max_upload_bytes = 209715200
+# Asynchronous job duration cap (2 hours by default).
+max_duration_seconds = 7200
+# Maximum decoded audio size accepted as base64 JSON (10 MiB by default).
+max_base64_bytes = 10485760
+
+[jobs]
+# Terminal job metadata/transcripts expire after this many seconds.
+retention_seconds = 604800
+cleanup_interval_seconds = 60
+# Maximum accepted async jobs waiting for a model before POST /v1/jobs
+# returns 503 with Retry-After.
+max_queued_jobs_per_model = 100
+
+# Internal URL ingestion for async jobs. An empty allowlist disables URL
+# ingestion. Entries are exact origins, e.g. "http://media.internal:8080", or
+# tables: { scheme = "http", host = "media.internal", port = 8080 }.
+[url_fetch]
+allowlist = []
+timeout_seconds = 30
+max_redirects = 0
+
+[worker]
+request_timeout_seconds = 300
+
+# Private supervisor control plane. The supervisor starts/reuses workers and
+# returns the internal worker address the gateway routes to. Remove this table
+# only for local development with legacy static model.worker_url routing.
+[supervisor]
+base_url = "http://supervisor:9100"
+# Must exceed the supervisor worker startup timeout (default 300 s).
+request_timeout_seconds = 310
+health_timeout_seconds = 2
+
+# CPU Silero VAD settings. Defaults match the bundled Silero VAD v6.3 model.
+# model_path defaults to the bundled MIT-licensed ONNX model; override only to
+# use another local copy of the same model.
+[vad]
+# model_path = "/opt/asr/silero_vad.onnx"
+threshold = 0.5
+min_speech_duration_ms = 250
+min_silence_duration_ms = 100
+speech_pad_ms = 30
+
+[manifest]
+path = "models.toml"
+
+# Admin UI/session controls. The UI at /admin and /v1/admin API are enabled
+# when config/secrets.toml has an [admin] table (generated on first launch).
+# Behind a TLS reverse proxy set cookie_secure = true and trusted_proxies.
+[admin]
+cookie_secure = false
+trusted_proxies = []
+session_idle_seconds = 1800
+session_absolute_seconds = 28800
+login_max_failures = 5
+login_window_seconds = 900
+audit_retention_days = 90
+audit_max_rows = 10000

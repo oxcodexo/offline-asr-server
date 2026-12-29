@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Edit API key — ASR Gateway Admin{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Edit API key</h1>
+    <p class="muted">Key <code>{{ key.id }}</code> · {{ key.prefix }}…{{ key.last4 }} · <span class="status status-{{ key.status }}">{{ key.status }}</span></p>
+  </div>
+  <a class="btn" href="/admin/keys">Back to keys</a>
+</div>
+
+<section class="panel">
+  <form method="post" action="/admin/keys/{{ key.id|urlencode }}/edit" class="form-grid">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <label for="label">Label</label>
+    <input id="label" name="label" type="text" maxlength="100" required value="{{ key.label }}">
+
+    <label for="rate">Rate limit / minute</label>
+    <input id="rate" name="rate_limit_per_minute" type="number" min="1" required value="{{ key.rate_limit_per_minute }}">
+
+    <label for="expires">Expires at (UTC, optional)</label>
+    <input id="expires" name="expires_at" type="text" value="{{ expires_value }}" placeholder="2027-01-01T00:00:00Z">
+
+    <span class="field-label">Allowed models</span>
+    <div class="field-group">
+      <label class="checkbox"><input type="checkbox" name="allow_all" value="true" {{ "checked" if key.allowed_models is none else "" }}> All models</label>
+      <input name="allowed_models" type="text" value="{{ allowed_value }}" placeholder="Comma-separated model IDs or aliases">
+      <span class="muted small">Unchecking “All models” with an empty list allows no models. Disabled references are retained.</span>
+    </div>
+
+    <span></span>
+    <div><button type="submit" class="btn btn-primary">Save changes</button></div>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>Rotation and revocation</h2>
+  <div class="stack">
+    <form method="post" action="/admin/keys/{{ key.id|urlencode }}/rotate" class="inline-form">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <label for="grace">Grace period</label>
+      <select id="grace" name="grace_seconds">
+        <option value="86400" selected>24 hours</option>
+        <option value="604800">7 days</option>
+        <option value="3600">1 hour</option>
+        <option value="0">Immediate</option>
+      </select>
+      <button type="submit" class="btn btn-primary" data-confirm="Rotate this key? The new secret is shown once.">Rotate secret</button>
+    </form>
+    {% if key.rotation and key.rotation.active %}
+    <form method="post" action="/admin/keys/{{ key.id|urlencode }}/revoke-rotation" class="inline-form">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <button type="submit" class="btn">Revoke old secret now</button>
+    </form>
+    {% endif %}
+    <form method="post" action="/admin/keys/{{ key.id|urlencode }}/revoke" class="inline-form">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <label class="checkbox"><input type="checkbox" name="cancel_jobs" value="true"> Cancel active jobs</label>
+      <label for="reason">Reason</label>
+      <input id="reason" name="reason" type="text" maxlength="200" placeholder="optional">
+      <button type="submit" class="btn btn-danger" data-confirm="Revoke this API key? It remains as a tombstone and cannot authenticate again.">Revoke key</button>
+    </form>
+  </div>
+</section>
+{% endblock %}

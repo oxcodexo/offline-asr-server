@@ -1286,7 +1286,8 @@ def test_ops_metrics_after_traffic_and_readiness_database_failure(
         assert ready_body["status"] == "ok"
         assert ready_body["checks"]["state"] == "ok"
         assert ready_body["checks"]["database"] == "ok"
-        assert ready_body["checks"]["manifest"] == "ok"
+        assert ready_body["checks"]["control_database"] == "ok"
+        assert ready_body["checks"]["catalog_sync"] == "ok"
         assert ready_body["checks"]["control_plane"] == "ok"
 
         database_path = stack.settings.state_directory / "jobs.sqlite3"
@@ -1301,7 +1302,8 @@ def test_ops_metrics_after_traffic_and_readiness_database_failure(
         assert degraded_body["status"] == "degraded"
         assert degraded_body["checks"]["database"] == "unavailable"
         assert degraded_body["checks"]["state"] == "ok"
-        assert degraded_body["checks"]["manifest"] == "ok"
+        assert degraded_body["checks"]["control_database"] == "ok"
+        assert degraded_body["checks"]["catalog_sync"] == "ok"
         still_degraded = httpx.get(
             f"{stack.ops_url}/readyz", timeout=5.0, trust_env=False
         )
@@ -1432,7 +1434,7 @@ def test_ops_listener_assigns_request_ids_without_polluting_metrics(
     assert ops_record["duration_ms"] >= 0
 
 
-def test_ops_readiness_detects_corrupted_or_changed_manifest(
+def test_ops_readiness_uses_control_database_not_manifest_file(
     tmp_path: Path, worker_url: str
 ) -> None:
     with live_stack(
@@ -1442,31 +1444,34 @@ def test_ops_readiness_detects_corrupted_or_changed_manifest(
     ) as stack:
         ready = httpx.get(f"{stack.ops_url}/readyz", timeout=5.0, trust_env=False)
         assert ready.status_code == 200, ready.text
-        assert ready.json()["checks"]["manifest"] == "ok"
+        assert ready.json()["checks"]["control_database"] == "ok"
+        assert ready.json()["checks"]["catalog_sync"] == "ok"
+        assert "manifest" not in ready.json()["checks"]
 
         original = stack.files.manifest.read_text(encoding="utf-8")
         stack.files.manifest.write_text("[[[ not valid toml", encoding="utf-8")
         corrupted = httpx.get(
             f"{stack.ops_url}/readyz", timeout=5.0, trust_env=False
         )
-        assert corrupted.status_code == 503
-        assert corrupted.json()["checks"]["manifest"] == "unavailable"
+        assert corrupted.status_code == 200, corrupted.text
 
-        changed = original.replace('"fake-echo"', '"fake-echo-changed"')
-        assert changed != original
-        stack.files.manifest.write_text(changed, encoding="utf-8")
+        stack.files.manifest.write_text(
+            original.replace('"fake-echo"', '"fake-echo-changed"'), encoding="utf-8"
+        )
         changed_response = httpx.get(
             f"{stack.ops_url}/readyz", timeout=5.0, trust_env=False
         )
-        assert changed_response.status_code == 503
-        assert changed_response.json()["checks"]["manifest"] == "unavailable"
+        assert changed_response.status_code == 200, changed_response.text
 
         stack.files.manifest.write_text(original, encoding="utf-8")
-        restored = httpx.get(
+        control_db = stack.settings.state_directory / "control.sqlite3"
+        assert control_db.is_file()
+        control_db.unlink()
+        missing_control = httpx.get(
             f"{stack.ops_url}/readyz", timeout=5.0, trust_env=False
         )
-        assert restored.status_code == 200, restored.text
-        assert restored.json()["checks"]["manifest"] == "ok"
+        assert missing_control.status_code == 503
+        assert missing_control.json()["checks"]["control_database"] == "unavailable"
 
 
 def test_structured_logs_propagate_request_ids_and_redact_sensitive_content(

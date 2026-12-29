@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import threading
 import time
@@ -11,12 +12,41 @@ from pathlib import Path
 import uvicorn
 
 from asr_gateway.app import create_app_from_settings
-from asr_gateway.config import ConfigError, load_settings
+from asr_gateway.config import ConfigError, Settings, load_settings
 from asr_gateway.logging_setup import configure_logging
 from asr_gateway.ops import create_ops_app
 
 logger = logging.getLogger("asr_gateway.startup")
 OPS_START_TIMEOUT_SECONDS = 5.0
+
+
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip().lower()
+    if normalized == "localhost":
+        return True
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def warn_if_insecure_admin_transport(settings: Settings) -> None:
+    """Log a warning when the admin UI/API is exposed over non-loopback HTTP."""
+
+    if not settings.admin_configured or settings.gateway.admin.cookie_secure:
+        return
+    host = settings.gateway.server.host
+    if _is_loopback_host(host):
+        return
+    logger.warning(
+        "admin UI/API is served over plain HTTP on a non-loopback address; "
+        "terminate TLS at a reverse proxy with [admin] cookie_secure = true "
+        "or use an SSH tunnel, and do not expose /admin or /v1/admin on "
+        "untrusted networks",
+        extra={"event": "admin.insecure_transport", "host": host},
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -50,6 +80,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         raise SystemExit(2) from None
 
+    warn_if_insecure_admin_transport(settings)
     app = create_app_from_settings(settings)
     ops_app = create_ops_app(settings, app.state.worker_router)
     ops_server = uvicorn.Server(

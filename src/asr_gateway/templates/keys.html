@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% block title %}API Keys — ASR Gateway Admin{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>API Keys</h1>
+    <p class="muted">Keys authenticate public <code>/v1</code> calls. Secrets are shown once and stored only as hashes.</p>
+  </div>
+</div>
+
+{% if new_key %}
+<section class="notice notice-important" role="status">
+  <h2>New API key secret (shown once)</h2>
+  <p>Copy this value now. It cannot be retrieved again; rotate the key if you lose it.</p>
+  <div class="secret-row">
+    <code id="new-key-secret" class="secret-value">{{ new_key }}</code>
+    <button type="button" class="btn btn-small" data-copy="new-key-secret">Copy</button>
+  </div>
+  {% if new_key_record %}
+  <p class="muted small">ID <code>{{ new_key_record.id }}</code> · label <code>{{ new_key_record.label }}</code> · prefix <code>{{ new_key_record.prefix }}</code> · last4 <code>{{ new_key_record.last4 }}</code></p>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if legacy_notice %}
+<div class="notice notice-warning">
+  <strong>Legacy API keys imported.</strong>
+  {{ legacy_notice.count }} key(s) from <code>secrets.toml</code> were imported on first start; <code>[api].keys</code> is now ignored.
+  <form method="post" action="/admin/keys/legacy-notice/ack" class="inline">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <button type="submit" class="btn btn-small">Acknowledge</button>
+  </form>
+</div>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Create key</h2>
+  </div>
+  <form method="post" action="/admin/keys" class="form-grid">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <label for="new-label">Label</label>
+    <input id="new-label" name="label" type="text" maxlength="100" required placeholder="e.g. production-app">
+
+    <label for="new-rate">Rate limit / minute</label>
+    <input id="new-rate" name="rate_limit_per_minute" type="number" min="1" value="60" required>
+
+    <label for="new-expires">Expires at (UTC, optional)</label>
+    <input id="new-expires" name="expires_at" type="text" placeholder="2027-01-01T00:00:00Z">
+
+    <span class="field-label">Allowed models</span>
+    <div class="field-group">
+      <label class="checkbox"><input type="checkbox" name="allow_all" value="true" checked> All models (including future enabled models)</label>
+      <input name="allowed_models" type="text" placeholder="Comma-separated model IDs or aliases (used when 'All models' is unchecked)">
+      <span class="muted small">Leave the list blank with “All models” unchecked to allow no models. Disabled model references are retained until re-enabled.</span>
+    </div>
+
+    <span></span>
+    <div><button type="submit" class="btn btn-primary">Create API key</button></div>
+  </form>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Key list</h2>
+    <span class="muted">{{ keys|length }} key(s)</span>
+  </div>
+  {% if keys %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Label / ID</th><th>Status</th><th>Secret metadata</th><th>Allowed models</th><th>Rate limit</th><th>Expiry / last used</th><th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for key in keys %}
+        <tr>
+          <td>
+            <strong>{{ key.label }}</strong>
+            <div class="muted small"><code>{{ key.id }}</code> · {{ key.source }}</div>
+            {% if key.revoked_at %}
+            <div class="muted small">Revoked {{ key.revoked_at|ts }}{% if key.revocation_reason %} · {{ key.revocation_reason }}{% endif %}</div>
+            {% endif %}
+          </td>
+          <td>
+            <span class="status status-{{ key.status }}">{{ key.status }}</span>
+            {% if key.rotation and key.rotation.active %}
+            <div class="muted small">gap to {{ key.rotation.grace_until|ts }}</div>
+            {% endif %}
+          </td>
+          <td>
+            <code>{{ key.prefix }}…{{ key.last4 }}</code>
+            {% if key.rotation and key.rotation.previous_last4 %}
+            <div class="muted small">previous …{{ key.rotation.previous_last4 }}</div>
+            {% endif %}
+          </td>
+          <td class="small">
+            {% if key.allowed_models is none %}All models
+            {% elif key.allowed_models %} {{ key.allowed_models|join(", ") }}
+            {% else %}<span class="muted">None</span>{% endif %}
+          </td>
+          <td>{{ key.rate_limit_per_minute }}/min</td>
+          <td class="small">
+            <div>expires: {{ key.expires_at|ts if key.expires_at else "never" }}</div>
+            <div>used: {{ key.last_used_at|ts if key.last_used_at else "never" }}</div>
+          </td>
+          <td class="actions">
+            {% if key.status != "revoked" %}
+            <a class="btn btn-small" href="/admin/keys/{{ key.id|urlencode }}">Edit</a>
+            <form method="post" action="/admin/keys/{{ key.id|urlencode }}/rotate" class="inline">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <select name="grace_seconds" aria-label="Rotation grace period">
+                <option value="86400" selected>24h grace</option>
+                <option value="604800">7d grace</option>
+                <option value="3600">1h grace</option>
+                <option value="0">Immediate</option>
+              </select>
+              <button type="submit" class="btn btn-small" data-confirm="Rotate this key? The old secret stays valid during the selected grace window.">Rotate</button>
+            </form>
+            {% if key.rotation and key.rotation.active %}
+            <form method="post" action="/admin/keys/{{ key.id|urlencode }}/revoke-rotation" class="inline">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-small" data-confirm="End the rotation grace window now?">Revoke old secret</button>
+            </form>
+            {% endif %}
+            <form method="post" action="/admin/keys/{{ key.id|urlencode }}/revoke" class="inline">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <label class="checkbox small"><input type="checkbox" name="cancel_jobs" value="true"> cancel active jobs</label>
+              <button type="submit" class="btn btn-small btn-danger" data-confirm="Revoke this API key? New requests are rejected immediately.">Revoke</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted empty">No API keys yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

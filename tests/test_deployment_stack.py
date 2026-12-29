@@ -833,6 +833,7 @@ def test_stack_cli_mains_and_script_syntax_help_and_bundle_bootstrap(
 
     scripts = {
         "build_offline_bundle.py": "--output",
+        "package_stack.py": "--output",
         "preflight.py": "--bundle-dir",
         "verify_bundle.py": "--bundle-dir",
         "load_images.py": "--bundle-dir",
@@ -840,6 +841,7 @@ def test_stack_cli_mains_and_script_syntax_help_and_bundle_bootstrap(
         "stop_stack.py": "--bundle-dir",
         "status_stack.py": "--bundle-dir",
         "logs_stack.py": "--bundle-dir",
+        "launch_stack.py": "--stack-root",
         "smoke_models.py": "--base-url",
         "load_test.py": "--base-url",
     }

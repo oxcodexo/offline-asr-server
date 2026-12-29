@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -100,3 +100,19 @@ class SupervisorErrorDetail(BaseModel):
 
 class SupervisorErrorEnvelope(BaseModel):
     error: SupervisorErrorDetail
+
+
+class CatalogSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    generation: int = Field(ge=0)
+    manifest: dict[str, Any]
+    reason: str | None = None
+
+
+class CatalogSyncResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    generation: int
+    accepted: bool = True
+    enabled_models: list[str] = Field(default_factory=list)

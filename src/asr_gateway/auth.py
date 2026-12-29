@@ -7,11 +7,10 @@ from fastapi import Request
 from asr_contracts.http import parse_bearer_token
 from asr_gateway.config import ApiPrincipal
 from asr_gateway.errors import ApiError
-from asr_gateway.request_context import get_rate_limiter, get_settings
+from asr_gateway.request_context import get_key_service, get_rate_limiter, get_settings
 
 
 async def require_api_key(request: Request) -> ApiPrincipal:
-    settings = get_settings(request)
     authorization = request.headers.get("authorization")
     if not authorization:
         raise ApiError(
@@ -28,17 +27,26 @@ async def require_api_key(request: Request) -> ApiPrincipal:
             code="invalid_api_key",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    principal = settings.authenticate(token)
-    if principal is None:
+    auth = get_key_service(request).authenticate(token)
+    if auth is None:
         raise ApiError(
             401,
             "Incorrect API key provided.",
             code="invalid_api_key",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if auth.expired:
+        raise ApiError(
+            401,
+            "API key has expired.",
+            code="invalid_api_key",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    principal = auth.principal
     request.state.api_key_label = principal.label
+    request.state.api_key_id = principal.key_id
     retry_after = get_rate_limiter(request).check(
-        principal.label, principal.rate_limit_per_minute
+        principal.key_id or principal.label, principal.rate_limit_per_minute
     )
     if retry_after is not None:
         raise ApiError(
@@ -79,8 +87,13 @@ async def require_admin_key(request: Request) -> ApiPrincipal:
     if principal is not None:
         request.state.api_key_label = principal.label
         request.state.admin_authenticated = True
+        request.state.admin_actor = principal.label
         return principal
-    if settings.authenticate(token) is not None:
+    managed_auth = get_key_service(request).authenticate(token)
+    if (
+        (managed_auth is not None and not managed_auth.expired)
+        or settings.authenticate(token) is not None
+    ):
         raise ApiError(
             403,
             "A regular API key cannot access the admin API.",

@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}Audit — ASR Gateway Admin{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Audit log</h1>
+    <p class="muted">Bounded SQLite history of admin actions, logins, key lifecycle, and model changes. Secrets and request bodies are never stored.</p>
+  </div>
+</div>
+<section class="panel">
+  <form method="get" action="/admin/audit" class="filters">
+    <label>Action
+      <input name="action" type="text" value="{{ filters.action }}" placeholder="models., keys., auth.">
+    </label>
+    <label>Actor
+      <input name="actor_label" type="text" value="{{ filters.actor_label }}" placeholder="admin">
+    </label>
+    <label>Target
+      <input name="target" type="text" value="{{ filters.target }}" placeholder="model/key ID">
+    </label>
+    <label>Outcome
+      <select name="outcome">
+        <option value="">Any</option>
+        {% for value in ["success", "failure"] %}
+        <option value="{{ value }}" {{ "selected" if filters.outcome == value else "" }}>{{ value }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Since (UTC/ISO)
+      <input name="since" type="text" value="{{ filters.since }}" placeholder="2026-01-01T00:00:00Z">
+    </label>
+    <label>Until (UTC/ISO)
+      <input name="until" type="text" value="{{ filters.until }}" placeholder="2026-01-02T00:00:00Z">
+    </label>
+    <button type="submit" class="btn">Filter</button>
+    <a class="btn" href="/admin/audit">Reset</a>
+  </form>
+</section>
+<section class="panel">
+  <div class="panel-head">
+    <h2>Entries</h2>
+    <span class="muted">{{ total }} matching</span>
+  </div>
+  {% if entries %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Time</th><th>Action</th><th>Outcome</th><th>Actor</th><th>Session</th><th>Target</th><th>Detail</th></tr></thead>
+      <tbody>
+        {% for entry in entries %}
+        <tr>
+          <td class="small">{{ entry.timestamp|ts }}</td>
+          <td><code>{{ entry.action }}</code></td>
+          <td><span class="status status-{{ entry.outcome }}">{{ entry.outcome }}</span></td>
+          <td>{{ entry.actor_label or "—" }}</td>
+          <td class="small"><code>{{ entry.session_id or "—" }}</code></td>
+          <td><code>{{ entry.target or "—" }}</code></td>
+          <td class="small"><code>{{ entry.detail|tojson }}</code></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if has_more or offset > 0 %}
+  <div class="pager">
+    {% if offset > 0 %}<a class="btn btn-small" href="/admin/audit?{{ prev_query }}">Previous</a>{% endif %}
+    {% if has_more %}<a class="btn btn-small" href="/admin/audit?{{ next_query }}">Next</a>{% endif %}
+  </div>
+  {% endif %}
+  {% else %}
+  <p class="muted empty">No audit entries match these filters.</p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -10,7 +10,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
@@ -22,7 +22,14 @@ from asr_contracts import (
     WorkerTranscribeRequest,
 )
 from asr_gateway.admin_routes import register_admin_routes
+from asr_gateway.admin_sessions import AdminSessionManager
+from asr_gateway.admin_ui import (
+    install_admin_security_middleware,
+    register_admin_ui,
+)
+from asr_gateway.audit import AuditService
 from asr_gateway.auth import require_api_key
+from asr_gateway.catalog import CatalogService, load_initial_manifest
 from asr_gateway.chunking import build_chunks
 from asr_gateway.config import (
     ApiPrincipal,
@@ -30,12 +37,14 @@ from asr_gateway.config import (
     load_settings,
     register_secrets_values,
 )
+from asr_gateway.control_store import CONTROL_DATABASE_NAME, ControlStore
 from asr_gateway.errors import ApiError, install_exception_handlers
 from asr_gateway.formats import Segment, render_srt, render_vtt
 from asr_gateway.ingest import prepare_audio, safe_suffix, save_upload
 from asr_gateway.job_manager import JobManager
 from asr_gateway.job_routes import register_job_routes
 from asr_gateway.job_store import JOBS_DATABASE_NAME, JobStore
+from asr_gateway.keys import KeyService
 from asr_gateway.manifest import ModelRegistry
 from asr_gateway.metrics import Metrics
 from asr_gateway.middleware import install_request_context_middleware
@@ -100,16 +109,35 @@ def create_app_from_settings(
     @asynccontextmanager
     async def lifespan(lifespan_app: FastAPI) -> AsyncIterator[None]:
         await lifespan_app.state.job_manager.start()
+        await lifespan_app.state.catalog_service.start()
         try:
             yield
         finally:
+            await lifespan_app.state.catalog_service.stop()
             await lifespan_app.state.job_manager.stop()
             await lifespan_app.state.schedulers.close()
             lifespan_app.state.job_store.close()
+            lifespan_app.state.control_store.close()
 
-    app = FastAPI(title="ASR Gateway", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title="ASR Gateway",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url="/docs" if settings.gateway.expose_docs else None,
+        redoc_url="/redoc" if settings.gateway.expose_docs else None,
+        openapi_url="/openapi.json" if settings.gateway.expose_docs else None,
+    )
     app.state.settings = settings
-    app.state.registry = ModelRegistry(settings.manifest.models)
+    clock_fn: Callable[[], float] = clock if clock is not None else time.time
+    app.state.clock = clock_fn
+    app.state.created_at = int(float(app.state.clock()))
+    control_store = ControlStore(
+        settings.state_directory / CONTROL_DATABASE_NAME,
+        clock=lambda: float(app.state.clock()),
+    )
+    app.state.control_store = control_store
+    initial_manifest = load_initial_manifest(control_store, settings.manifest)
+    app.state.registry = ModelRegistry(initial_manifest.models)
     app.state.worker_client = WorkerClient(
         internal_token=settings.internal_token,
         request_timeout_seconds=settings.gateway.worker.request_timeout_seconds,
@@ -134,14 +162,12 @@ def create_app_from_settings(
         )
     )
     app.state.rate_limiter = RateLimiter()
-    app.state.clock = clock if clock is not None else time.time
-    app.state.created_at = int(float(app.state.clock()))
     app.state.metrics = Metrics()
     app.state.recent_errors = RecentErrorStore(
         clock=lambda: float(app.state.clock()),
     )
     app.state.schedulers = SchedulerRegistry(
-        settings.manifest.models,
+        initial_manifest.models,
         max_queued_jobs_per_model=settings.gateway.jobs.max_queued_jobs_per_model,
     )
     app.state.job_store = JobStore(settings.state_directory / JOBS_DATABASE_NAME)
@@ -157,17 +183,79 @@ def create_app_from_settings(
         metrics=app.state.metrics,
         recent_errors=app.state.recent_errors,
     )
+    app.state.audit_service = AuditService(
+        control_store,
+        retention_days=settings.gateway.admin.audit_retention_days,
+        max_rows=settings.gateway.admin.audit_max_rows,
+        clock=lambda: float(app.state.clock()),
+    )
+    app.state.catalog_service = CatalogService(
+        settings_manifest_path=settings.gateway.manifest.path,
+        store=control_store,
+        registry=app.state.registry,
+        schedulers=app.state.schedulers,
+        job_store=app.state.job_store,
+        job_manager=app.state.job_manager,
+        worker_router=app.state.worker_router,
+        audit=app.state.audit_service,
+        clock=lambda: float(app.state.clock()),
+        supervisor_configured=supervisor_url is not None,
+        max_queued_jobs_per_model=settings.gateway.jobs.max_queued_jobs_per_model,
+        retention_seconds=settings.gateway.jobs.retention_seconds,
+    )
+    app.state.key_service = KeyService(
+        control_store,
+        clock=lambda: float(app.state.clock()),
+        canonicalize_models=app.state.catalog_service.canonicalize_models,
+    )
+
+    def _audit_expired_key(record: Any) -> None:
+        app.state.audit_service.record(
+            actor_label="system",
+            action="keys.expired",
+            target=record.id,
+            outcome="success",
+            detail={"label": record.label},
+        )
+
+    app.state.key_service.set_on_expired(_audit_expired_key)
+    legacy_import = app.state.key_service.import_legacy_keys(
+        settings.secrets.api.keys,
+        audit=lambda **kwargs: app.state.audit_service.record(
+            actor_label="system", **kwargs
+        ),
+    )
+    legacy_map = {label: key_id for label, key_id in legacy_import.imported}
+    if not legacy_map:
+        legacy_map = {
+            record.label: record.id
+            for record in app.state.key_service.list()
+            if record.source == "legacy"
+        }
+    if legacy_map and app.state.job_store.exists():
+        app.state.job_store.backfill_owner_key_ids(legacy_map)
+    app.state.catalog_service.set_audit_expired_callback(
+        app.state.key_service.audit_expired
+    )
+    app.state.admin_sessions = AdminSessionManager(
+        idle_timeout_seconds=settings.gateway.admin.session_idle_seconds,
+        absolute_timeout_seconds=settings.gateway.admin.session_absolute_seconds,
+        login_max_failures=settings.gateway.admin.login_max_failures,
+        login_window_seconds=settings.gateway.admin.login_window_seconds,
+        clock=lambda: float(app.state.clock()),
+    )
     app.state.worker_router.gateway_state = app.state
 
     install_request_context_middleware(app)
     install_exception_handlers(app)
+    install_admin_security_middleware(app)
 
     v1 = APIRouter(prefix="/v1", dependencies=[Depends(require_api_key)])
 
     @v1.get("/models")
     async def list_models(
         request: Request,
-        _principal: Annotated[ApiPrincipal, Depends(require_api_key)],
+        principal: Annotated[ApiPrincipal, Depends(require_api_key)],
     ) -> dict[str, object]:
         return {
             "object": "list",
@@ -182,6 +270,7 @@ def create_app_from_settings(
                     "capabilities": dict(model.capabilities),
                 }
                 for model in get_registry(request).enabled_models
+                if principal.allows_model(model.id, model.aliases)
             ],
         }
 
@@ -458,4 +547,5 @@ def create_app_from_settings(
     register_job_routes(v1)
     app.include_router(v1)
     register_admin_routes(app)
+    register_admin_ui(app)
     return app

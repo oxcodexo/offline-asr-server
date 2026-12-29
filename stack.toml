@@ -1,0 +1,10 @@
+# Single source of truth for the offline ASR stack.
+[gateway]
+# Ports published on the host.
+api_port = 1111
+ops_port = 1112
+
+[paths]
+# Existing model snapshots on the air-gapped host. Relative paths resolve
+# against this stack directory.
+models_dir = "models"

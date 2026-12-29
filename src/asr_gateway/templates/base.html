@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}ASR Gateway Admin{% endblock %}</title>
+  <link rel="stylesheet" href="/admin/static/app.css">
+  <script src="/admin/static/htmx.min.js" defer></script>
+  <script src="/admin/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">ASR</span>
+      <span class="brand-title">Gateway Admin</span>
+    </div>
+    {% if session %}
+    <nav aria-label="Admin navigation">
+      <a href="/admin" class="{{ 'active' if active == 'overview' else '' }}">Overview</a>
+      <a href="/admin/models" class="{{ 'active' if active == 'models' else '' }}">Models</a>
+      <a href="/admin/keys" class="{{ 'active' if active == 'keys' else '' }}">API Keys</a>
+      <a href="/admin/jobs" class="{{ 'active' if active == 'jobs' else '' }}">Jobs</a>
+      <a href="/admin/errors" class="{{ 'active' if active == 'errors' else '' }}">Errors</a>
+      <a href="/admin/audit" class="{{ 'active' if active == 'audit' else '' }}">Audit</a>
+      <a href="/admin/catalog" class="{{ 'active' if active == 'catalog' else '' }}">API Reference</a>
+    </nav>
+    <div class="session-box">
+      <span class="chip">{{ session.label }}</span>
+      <form method="post" action="/admin/logout" class="inline">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-small">Log out</button>
+      </form>
+      <form method="post" action="/admin/logout-all" class="inline">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-small btn-danger">Log out all</button>
+      </form>
+    </div>
+    {% endif %}
+  </header>
+  <main class="container">
+    {% if flashes %}
+    <div class="flashes" role="status">
+      {% for flash in flashes %}
+      <div class="flash flash-{{ flash.level }}">{{ flash.message }}</div>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="footer">
+    <span>ASR Gateway control plane</span>
+    <span>Control database: <code>control.sqlite3</code></span>
+  </footer>
+</body>
+</html>

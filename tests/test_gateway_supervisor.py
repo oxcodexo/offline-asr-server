@@ -371,6 +371,14 @@ def test_gateway_startup_failure_returns_503_and_degraded_readiness(
                 gateway_url, audio, request_id="startup-recovered-request"
             )
             assert recovered.status_code == 200, recovered.text
+            wait_until(
+                lambda: httpx.get(
+                    f"{ops_url}/readyz", timeout=5.0, trust_env=False
+                ).status_code
+                == 200,
+                timeout=5.0,
+                message="gateway did not resynchronize its catalog after recovery",
+            )
             ready = httpx.get(f"{ops_url}/readyz", timeout=5.0, trust_env=False)
             assert ready.status_code == 200
             assert ready.json()["status"] == "ok"

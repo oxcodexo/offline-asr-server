@@ -475,6 +475,7 @@ class SchedulerRegistry:
     """Owns one scheduler per enabled model."""
 
     def __init__(self, models: Iterable[ModelEntry], *, max_queued_jobs_per_model: int) -> None:
+        self._max_queued_jobs_per_model = max_queued_jobs_per_model
         self._schedulers = {
             model.id: ModelScheduler(
                 model_id=model.id,
@@ -493,6 +494,47 @@ class SchedulerRegistry:
 
     def get(self, model_id: str) -> ModelScheduler | None:
         return self._schedulers.get(model_id)
+
+    def reconcile(self, models: Iterable[ModelEntry]) -> None:
+        """Add or update schedulers for enabled models, keeping existing ones."""
+
+        for model in models:
+            existing = self._schedulers.get(model.id)
+            if existing is not None:
+                existing.worker_concurrency = model.worker_concurrency
+                continue
+            if not model.enabled:
+                continue
+            self._schedulers[model.id] = ModelScheduler(
+                model_id=model.id,
+                worker_concurrency=model.worker_concurrency,
+                queue_depth=self._queue_depth,
+            )
+
+    @property
+    def _queue_depth(self) -> int:
+        return self._max_queued_jobs_per_model
+
+    def is_idle(self, model_id: str) -> bool:
+        scheduler = self._schedulers.get(model_id)
+        if scheduler is None:
+            return True
+        snapshot = scheduler.snapshot()
+        return (
+            snapshot["queued_sync"] == 0
+            and snapshot["queued_async_chunks"] == 0
+            and snapshot["queued_async_jobs"] == 0
+            and snapshot["active_async_jobs"] == 0
+            and snapshot["in_flight"] == 0
+        )
+
+    def ids(self) -> list[str]:
+        return list(self._schedulers)
+
+    async def retire(self, model_id: str) -> None:
+        scheduler = self._schedulers.pop(model_id, None)
+        if scheduler is not None:
+            await scheduler.close()
 
     def snapshot(self) -> dict[str, dict[str, int]]:
         return {

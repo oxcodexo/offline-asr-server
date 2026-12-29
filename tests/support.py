@@ -383,7 +383,12 @@ def fake_worker_state(url: str) -> dict[str, Any]:
 
 
 def assert_no_files(directory: Path) -> None:
-    files = [path for path in directory.rglob("*") if path.is_file()]
+    ignored = {"control.sqlite3", "control.sqlite3-wal", "control.sqlite3-shm"}
+    files = [
+        path
+        for path in directory.rglob("*")
+        if path.is_file() and path.name not in ignored
+    ]
     assert not files, f"staging files were not cleaned up: {files}"
 
 

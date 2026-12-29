@@ -275,6 +275,11 @@ def test_example_configs_offer_disabled_templates_and_placeholder_secrets() -> N
 def test_deployment_docs_cover_required_operational_topics() -> None:
     docs = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
     required_phrases = [
+        "scripts/package_stack.py",
+        "stack.toml",
+        "launch_stack.py",
+        "asr-stack-code.tar.gz",
+        "config/secrets.toml",
         "scripts/build_offline_bundle.py",
         "scripts/preflight.py",
         "scripts/load_images.py",

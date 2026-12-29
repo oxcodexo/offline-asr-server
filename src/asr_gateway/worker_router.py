@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Protocol
 
-from asr_contracts.supervisor import SupervisorWorkerStatus
+from asr_contracts.supervisor import CatalogSyncResponse, SupervisorWorkerStatus
 from asr_gateway.manifest import ModelEntry
 from asr_gateway.supervisor_client import (
     ControlPlaneHealth,
@@ -36,6 +36,15 @@ class WorkerRouter(Protocol):
     async def unload_worker(
         self, model: ModelEntry, request_id: str | None = None
     ) -> SupervisorWorkerStatus: ...
+
+    async def sync_catalog(
+        self,
+        generation: int,
+        manifest: dict[str, object],
+        *,
+        reason: str | None = None,
+        request_id: str | None = None,
+    ) -> CatalogSyncResponse: ...
 
 
 class SupervisorWorkerRouter:
@@ -79,6 +88,21 @@ class SupervisorWorkerRouter:
         self, model: ModelEntry, request_id: str | None = None
     ) -> SupervisorWorkerStatus:
         return await self._client.unload_worker(model.id, request_id=request_id)
+
+    async def sync_catalog(
+        self,
+        generation: int,
+        manifest: dict[str, object],
+        *,
+        reason: str | None = None,
+        request_id: str | None = None,
+    ) -> CatalogSyncResponse:
+        return await self._client.sync_catalog(
+            generation,
+            manifest,
+            reason=reason,
+            request_id=request_id,
+        )
 
 
 class StaticWorkerRouter:
@@ -126,6 +150,28 @@ class StaticWorkerRouter:
         raise WorkerStartupFailed(
             "the supervisor is not configured; workers are managed externally",
             code="worker_unavailable",
+        )
+
+    async def sync_catalog(
+        self,
+        generation: int,
+        manifest: dict[str, object],
+        *,
+        reason: str | None = None,
+        request_id: str | None = None,
+    ) -> CatalogSyncResponse:
+        raw_models = manifest.get("models", [])
+        models = raw_models if isinstance(raw_models, list) else []
+        return CatalogSyncResponse(
+            generation=generation,
+            accepted=True,
+            enabled_models=[
+                str(item["id"])
+                for item in models
+                if isinstance(item, dict)
+                and item.get("enabled") is True
+                and isinstance(item.get("id"), str)
+            ],
         )
 
 

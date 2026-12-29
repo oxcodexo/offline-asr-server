@@ -18,9 +18,10 @@ SCHEMA_VERSION = 3
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 
 _JOB_COLUMNS = (
-    "id, request_id, owner, model, language, adapter_options, status, cancel_requested, "
-    "created_at, updated_at, started_at, finished_at, expires_at, duration_seconds, "
-    "upload_path, normalized_path, result_json, error_code, error_message"
+    "id, request_id, owner, owner_key_id, model, language, adapter_options, status, "
+    "cancel_requested, created_at, updated_at, started_at, finished_at, expires_at, "
+    "duration_seconds, upload_path, normalized_path, result_json, error_code, "
+    "error_message"
 )
 _CHUNK_COLUMNS = (
     "job_id, ordinal, chunk_id, path, start_seconds, end_seconds, text, language, "
@@ -92,6 +93,7 @@ class JobRecord:
     completed_chunks: int = 0
     total_chunks: int = 0
     request_id: str | None = None
+    owner_key_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -258,6 +260,16 @@ class JobStore:
             except Exception:
                 connection.execute("ROLLBACK")
                 raise
+        columns = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(jobs)").fetchall()
+        }
+        if "owner_key_id" not in columns:
+            connection.execute("ALTER TABLE jobs ADD COLUMN owner_key_id TEXT")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_owner_key "
+                "ON jobs (owner_key_id, created_at DESC)"
+            )
 
     def schema_version(self) -> int:
         with self._lock:
@@ -300,6 +312,7 @@ class JobStore:
         self,
         *,
         owner: str | None = None,
+        owner_key_id: str | None = None,
         model: str | None = None,
         status: JobStatus | None = None,
     ) -> dict[str, int]:
@@ -311,6 +324,9 @@ class JobStore:
         if owner is not None:
             clauses.append("owner = ?")
             parameters.append(owner)
+        if owner_key_id is not None:
+            clauses.append("owner_key_id = ?")
+            parameters.append(owner_key_id)
         if model is not None:
             clauses.append("model = ?")
             parameters.append(model)
@@ -370,6 +386,9 @@ class JobStore:
             id=str(row["id"]),
             request_id=row["request_id"],
             owner=str(row["owner"]),
+            owner_key_id=(
+                str(row["owner_key_id"]) if row["owner_key_id"] is not None else None
+            ),
             model=str(row["model"]),
             language=row["language"],
             adapter_options=adapter_options,
@@ -411,17 +430,19 @@ class JobStore:
         created_at: float,
         upload_path: str,
         request_id: str | None = None,
+        owner_key_id: str | None = None,
     ) -> JobRecord:
         with self._transaction() as connection:
             connection.execute(
-                "INSERT INTO jobs (id, request_id, owner, model, language, "
+                "INSERT INTO jobs (id, request_id, owner, owner_key_id, model, language, "
                 "adapter_options, status, cancel_requested, created_at, updated_at, "
                 "upload_path) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
                 (
                     job_id,
                     request_id,
                     owner,
+                    owner_key_id,
                     model,
                     language,
                     json.dumps(adapter_options, separators=(",", ":")),
@@ -450,10 +471,43 @@ class JobStore:
         )
         return self._row_to_job(rows[0]) if rows else None
 
+    def get_job_for_key(
+        self, job_id: str, *, owner_key_id: str, fallback_label: str | None = None
+    ) -> JobRecord | None:
+        if fallback_label is None:
+            rows = self._read(
+                self._job_select() + "WHERE j.id = ? AND j.owner_key_id = ?",
+                (job_id, owner_key_id),
+            )
+        else:
+            rows = self._read(
+                self._job_select()
+                + "WHERE j.id = ? AND (j.owner_key_id = ? OR "
+                "(j.owner_key_id IS NULL AND j.owner = ?))",
+                (job_id, owner_key_id, fallback_label),
+            )
+        return self._row_to_job(rows[0]) if rows else None
+
+    def backfill_owner_key_ids(self, label_to_key_id: dict[str, str]) -> int:
+        if not label_to_key_id:
+            return 0
+        updated = 0
+        with self._transaction() as connection:
+            for label, key_id in label_to_key_id.items():
+                cursor = connection.execute(
+                    "UPDATE jobs SET owner_key_id = ? "
+                    "WHERE owner_key_id IS NULL AND owner = ?",
+                    (key_id, label),
+                )
+                updated += cursor.rowcount
+        return updated
+
     def list_jobs(
         self,
         *,
-        owner: str | None,
+        owner: str | None = None,
+        owner_key_id: str | None = None,
+        owner_label: str | None = None,
         status: JobStatus | None = None,
         model: str | None = None,
         limit: int = 20,
@@ -464,6 +518,15 @@ class JobStore:
         if owner is not None:
             clauses.append("j.owner = ?")
             parameters.append(owner)
+        if owner_key_id is not None:
+            if owner_label is not None:
+                clauses.append(
+                    "(j.owner_key_id = ? OR (j.owner_key_id IS NULL AND j.owner = ?))"
+                )
+                parameters.extend([owner_key_id, owner_label])
+            else:
+                clauses.append("j.owner_key_id = ?")
+                parameters.append(owner_key_id)
         if status is not None:
             clauses.append("j.status = ?")
             parameters.append(status.value)
@@ -490,6 +553,29 @@ class JobStore:
             (JobStatus.QUEUED.value,),
         )
         return [str(row["id"]) for row in rows]
+
+    def active_jobs(
+        self,
+        *,
+        model: str | None = None,
+        owner_key_id: str | None = None,
+    ) -> list[JobRecord]:
+        clauses = ["j.status IN (?, ?)"]
+        parameters: list[Any] = [JobStatus.QUEUED.value, JobStatus.RUNNING.value]
+        if model is not None:
+            clauses.append("j.model = ?")
+            parameters.append(model)
+        if owner_key_id is not None:
+            clauses.append("j.owner_key_id = ?")
+            parameters.append(owner_key_id)
+        rows = self._read(
+            self._job_select()
+            + "WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY j.created_at ASC, j.rowid ASC",
+            tuple(parameters),
+        )
+        return [self._row_to_job(row) for row in rows]
 
     def active_job_ids(self) -> set[str]:
         rows = self._read(
@@ -765,14 +851,23 @@ class JobStore:
         self,
         job_id: str,
         *,
-        owner: str,
+        owner: str | None = None,
+        owner_key_id: str | None = None,
         now: float,
         retention_seconds: float,
     ) -> CancelOutcome | None:
+        clause = "id = ?"
+        parameters: list[Any] = [job_id]
+        if owner is not None:
+            clause += " AND owner = ?"
+            parameters.append(owner)
+        if owner_key_id is not None:
+            clause += " AND owner_key_id = ?"
+            parameters.append(owner_key_id)
         with self._transaction() as connection:
             row = connection.execute(
-                "SELECT status, cancel_requested FROM jobs WHERE id = ? AND owner = ?",
-                (job_id, owner),
+                f"SELECT status, cancel_requested FROM jobs WHERE {clause}",
+                tuple(parameters),
             ).fetchone()
             if row is None:
                 return None
@@ -809,18 +904,32 @@ class JobStore:
                 return None
             return CancelOutcome(job=job, action="cancel_requested")
 
-    def delete_job(self, job_id: str, *, owner: str) -> JobRecord | None:
+    def delete_job(
+        self,
+        job_id: str,
+        *,
+        owner: str | None = None,
+        owner_key_id: str | None = None,
+    ) -> JobRecord | None:
+        clause = "id = ?"
+        parameters: list[Any] = [job_id]
+        if owner is not None:
+            clause += " AND owner = ?"
+            parameters.append(owner)
+        if owner_key_id is not None:
+            clause += " AND owner_key_id = ?"
+            parameters.append(owner_key_id)
         with self._transaction() as connection:
             row = connection.execute(
-                "SELECT id FROM jobs WHERE id = ? AND owner = ?",
-                (job_id, owner),
+                f"SELECT id FROM jobs WHERE {clause}",
+                tuple(parameters),
             ).fetchone()
             if row is None:
                 return None
             existing = self.get_job(job_id)
             connection.execute(
-                "DELETE FROM jobs WHERE id = ? AND owner = ?",
-                (job_id, owner),
+                f"DELETE FROM jobs WHERE {clause}",
+                tuple(parameters),
             )
             return existing
 

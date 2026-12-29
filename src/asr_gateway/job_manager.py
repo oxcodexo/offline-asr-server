@@ -446,7 +446,7 @@ class JobManager:
         job_id = job.id
         model_scheduler: ModelScheduler | None = None
         try:
-            model = self._registry.resolve(job.model)
+            model = self._registry.resolve_for_processing(job.model)
             if model is None:
                 await self._fail_job(
                     job_id,

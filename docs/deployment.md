@@ -1,16 +1,26 @@
-# Offline deployment runbook (bundle, preflight, target stack)
+# Offline deployment runbook
 
-This runbook covers the air-gapped Ubuntu target with two NVIDIA H200 GPUs
-(2×H200 baseline), Docker Engine, the Compose v2 plugin, NVIDIA driver R580 or
-newer (CUDA 13.x baseline), and the NVIDIA Container Toolkit. Model weights are
-never in the repository, container images, or offline bundle; they are copied
-to the target as complete local Hugging Face snapshot directories.
+This runbook covers both air-gapped delivery paths for the Ubuntu target with two
+NVIDIA H200 GPUs (2×H200 baseline), Docker Engine, the Compose v2 plugin, NVIDIA
+driver R580 or newer (CUDA 13.x baseline), and the NVIDIA Container Toolkit.
+
+- **Minimal code-only stack package (recommended).** `scripts/package_stack.py`
+  reproducibly builds a tiny `asr-server/` folder or archive containing only the
+  launcher, canonical `stack.toml`, config templates, an empty `models/`
+  directory, and a pre-created `config/secrets.toml`. Docker images and model
+  snapshots are expected to already exist on the air-gapped host; the package
+  never ships image archives or model weights.
+- **Legacy full-image bundle workflow (optional).** The original
+  `scripts/build_offline_bundle.py` workflow can still build a self-contained
+  bundle with compressed `docker save` image tarballs and checksums for hosts
+  that must transfer images as files. It is documented later in this runbook.
 
 The target stack has two long-running Compose services:
 
-- `gateway` — public OpenAI-compatible API on `:8080`, ops listener bound on
-  host `127.0.0.1:9090` (`/healthz`, `/readyz`, `/metrics`), optional
-  `/v1/admin/*` API, shared state mounted read-write, no Docker socket.
+- `gateway` — public OpenAI-compatible API (configured by `stack.toml`, default
+  `:1111`), browser admin UI at `/admin` plus the `/v1/admin/*` JSON API, ops
+  listener bound on host `127.0.0.1:1112` (`/healthz`, `/readyz`, `/metrics`),
+  shared state mounted read-write, no Docker socket.
 - `supervisor` — private control plane on the internal `asr_internal` network,
   the only service with `/var/run/docker.sock`; it creates/starts/stops one
   worker container per enabled model from the pinned worker images.
@@ -20,7 +30,362 @@ preloads them) with no published host ports, read-only model/state mounts, and
 only the GPUs declared in the model manifest. See `docs/supervisor.md` for
 lifecycle behavior and the admin/ops endpoints.
 
-## 1. Build the offline bundle on a connected Linux host
+## Minimal code-only stack package (recommended)
+
+### 1. Reproducible package layout
+
+Build the package from the repository sources on the connected Linux host:
+
+```sh
+python3 scripts/package_stack.py \
+  --output dist/asr-stack/asr-server \
+  --archive dist/asr-stack/asr-stack-code.tar.gz
+```
+
+The package has this exact structure:
+
+| Path | Purpose |
+| --- | --- |
+| `asr-server/launch_stack.py` | Single launcher: renders runtime configs, verifies existing models and Docker images, sets runtime permissions, starts Compose, and waits for `/readyz`. |
+| `asr-server/stack.toml` | Canonical operator config for gateway ports (`api_port = 1111`, `ops_port = 1112`) and `paths.models_dir` (relative to the stack directory by default). |
+| `asr-server/templates/gateway.toml` | Gateway config template with `@API_PORT@`/`@OPS_PORT@` and absolute `@STACK_ROOT@` placeholders. |
+| `asr-server/templates/supervisor.toml` | Supervisor config template with pinned `[docker.images]` allowlist. |
+| `asr-server/templates/models.toml` | Model manifest template; the default enables the four production snapshots listed below and disables the optional templates. |
+| `asr-server/templates/compose.runtime.yaml` | Image-only Compose template (`pull_policy: never`) rendered with the configured ports, stack root, and models directory. |
+| `asr-server/models/` | Empty directory for existing model snapshot directories. |
+| `asr-server/config/secrets.toml` | Pre-created `0600` runtime secrets file with a generated default API key, internal worker token, and `[admin]` bootstrap key. |
+
+`scripts/package_stack.py` is the reproducible source of truth for this layout:
+
+- It copies only `scripts/launch_stack.py`, `stack.toml`, and the four templates.
+- It always creates an empty `models/` directory and refuses to replace an
+  output directory whose `models/` is non-empty, protecting local snapshots.
+- It creates `config/secrets.toml` on the first build with random `[api].keys`,
+  `[worker].internal_token`, and `[admin]` label/key values (never printed),
+  and preserves an existing `config/secrets.toml` across `--force` rebuilds;
+  existing secrets without `[admin]` remain valid and are preserved unchanged.
+  Use `--secrets-file PATH` to supply a specific secrets file instead.
+  Generated secrets are random, so a byte-identical archive requires the same
+  secrets file (or a preserved existing package).
+- Archive packing is deterministic for identical package contents: sorted
+  members, fixed modes/owners, zero mtimes, and gzip `mtime = 0`. Rebuilding
+  with `--force` and unchanged repo sources/secrets produces the same SHA-256.
+- `--archive PATH` accepts `.tar.gz`, `.tgz`, or `.tar` and writes one
+  top-level `asr-server/` directory. The archive contains no Docker images,
+  model weights, runtime state, generated `config/*.toml` overlays (other than
+  `secrets.toml`), or `__pycache__`.
+
+Useful options: `--output DIR` (default `dist/asr-stack/asr-server`), `--force`
+(replace a non-empty package, preserving `config/secrets.toml`), `--secrets-file
+PATH` (copy an operator-provided secrets file), and `--archive PATH`.
+
+### 2. Transfer and extract on the air-gapped target
+
+Copy the small archive and extract it:
+
+```sh
+scp dist/asr-stack/asr-stack-code.tar.gz operator@target:/opt/
+ssh operator@target
+cd /opt
+tar -xzf asr-stack-code.tar.gz
+cd /opt/asr-server
+```
+
+The package is code/config only; transfer model snapshots and Docker images
+separately or reuse what is already on the target. When updating an existing
+stack, back up `config/secrets.toml` before extracting a newly built archive
+and restore it afterward, because the archive includes a `config/secrets.toml`
+and extraction would overwrite the target copy. Existing model directories under
+`models/` are not removed by extraction of the archive's empty `models/`
+directory, but `package_stack.py` refuses to rebuild over non-empty models.
+
+### 3. Existing Docker images and model snapshots
+
+The minimal package expects these images to already be loaded in Docker on the
+air-gapped host (no registry pull or local build is attempted):
+
+- `asr-gateway:0.1.0` and `asr-supervisor:0.1.0`
+- Worker images for every enabled adapter according to
+  `templates/supervisor.toml`: `asr/worker-qwen-hf:0.1.0` (`fihria`/`moulsot`),
+  `asr/worker-vllm:0.35.0` (`voxtral-vllm`), and
+  `asr/worker-transformers5:0.1.0` (`voxtral-realtime`/`hf-generic`).
+
+`launch_stack.py` checks each required image with `docker image inspect` and
+fails with the missing tags before starting Compose. Compose uses
+`pull_policy: never`.
+
+Model weights are never in the package. Place complete local Hugging Face
+snapshot directories in `asr-server/models/` (the default), or point
+`stack.toml` at an existing absolute directory:
+
+```toml
+[paths]
+models_dir = "/data/models"
+```
+
+The default `templates/models.toml` enables:
+
+```text
+models/fihria-asr-1.7b/
+models/moulsot-0.3/
+models/voxtral-realtime-4b/
+models/voxtral-realtime-4b-arabic/
+```
+
+Disabled model entries are templates and do not require snapshot directories
+until enabled. On launch, `launch_stack.py` verifies every enabled model
+directory exists and adds read/traverse permissions for container UID `10001`
+(`chmod a+rX`-equivalent). Snapshot directory requirements, BF16-only baseline,
+and per-adapter files are covered in section 3 of the legacy workflow below
+(`params.json`, `tekken.json`, required weight shards, and `enabled = true`
+manifest fields).
+
+### 4. Configure ports, models, and API keys
+
+Edit only `stack.toml` to change host ports or the models location:
+
+```toml
+[gateway]
+api_port = 1111
+ops_port = 1112
+
+[paths]
+models_dir = "models"
+```
+
+`launch_stack.py` renders all port- and path-dependent values from `stack.toml`
+into `config/gateway.toml`, `config/supervisor.toml`, `config/models.toml`, and
+`compose.runtime.yaml`. Do not edit those generated files directly; edit
+`templates/gateway.toml`, `templates/supervisor.toml`, or
+`templates/models.toml` for other settings (for example enabling models or
+changing GPU reservations), then rerun the launcher. It validates rendered
+ports and rejects placeholder leakage.
+
+Bootstrap secrets and the internal worker token live in `config/secrets.toml`
+(mode `0600`), which the launcher preserves across launches. On first creation,
+both `launch_stack.py` and `package_stack.py` generate random values for a
+default API key (`[api].keys`), `[worker].internal_token`, and the `[admin]`
+table (`label = "admin"`, random `key`); generated values are stored in the
+file and never printed. The `[admin]` key logs in to `/admin` and authorizes
+`/v1/admin/*` as `Authorization: Bearer <admin-key>`. Existing
+`config/secrets.toml` files are preserved as-is; a file without `[admin]` still
+validates and runs, but the admin UI/API remain disabled until you add an
+`[admin]` table. Example minimal file:
+
+```toml
+[api]
+keys = [
+  { label = "default", key = "existing-or-new-api-key" },
+  { label = "client-b", key = "another-independent-key" },
+]
+
+[worker]
+internal_token = "existing-or-new-worker-token"
+
+[admin]
+label = "admin"
+key = "existing-or-new-admin-key"
+```
+
+Optional per-key fields in the legacy bootstrap `[api].keys` include
+`allowed_models = ["..."]` and `rate_limit_per_minute = 60`. Labels and key
+values must be unique and non-empty; generate independent high-entropy values
+(for example `secrets.token_urlsafe(48)`), never placeholder values. Keep the
+file mode `0600`; on launch as root the launcher sets ownership to UID `10001`
+(`chown 10001:10001 config/secrets.toml`, `chmod 600`) and also sets the state
+directory ownership/mode. To preserve existing clients, copy the old stack's
+`config/secrets.toml` into the new package before first launch (or build with
+`--secrets-file`). Keep secrets out of version control and backups encrypted.
+
+After first start, the gateway stores model toggles, API keys, audit history,
+and import metadata in `state/control.sqlite3`; `config/models.toml` only seeds
+an empty control database and is used for explicit imports from the admin UI.
+On first start, `[api].keys` from `secrets.toml` is imported once into an empty
+API key table for backwards compatibility and then ignored (with a one-time
+notice in the UI). Create and manage keys from `/admin/keys` or `/v1/admin/*`
+instead of editing `[api].keys`; `[worker].internal_token` and the `[admin]`
+bootstrap key remain in `secrets.toml`.
+
+Verify the package without writing runtime files or launching:
+
+```sh
+python3 launch_stack.py --verify-only
+```
+
+This validates `stack.toml`, renders all templates, checks for unexpanded
+placeholders and port mismatches, and verifies enabled model snapshot
+directories. Image availability is checked during the real launch.
+
+### 5. Launch, operations, and backups
+
+Run the launcher as root (required to set state/secrets ownership and model
+permissions):
+
+```sh
+sudo python3 /opt/asr-server/launch_stack.py
+```
+
+The launcher renders `config/gateway.toml`, `config/supervisor.toml`,
+`config/models.toml`, `compose.runtime.yaml`, preserves/generates
+`config/secrets.toml`, checks required Docker images, starts only `gateway` and
+`supervisor` with `docker compose ... up -d --no-build gateway supervisor`, and
+waits for `http://127.0.0.1:<ops_port>/readyz` (default timeout 300 s;
+`--timeout` overrides). With the default `stack.toml`:
+
+```text
+Public API: http://127.0.0.1:1111/v1
+Admin UI / API: http://127.0.0.1:1111/admin (and /v1/admin)
+Ops readiness/metrics: http://127.0.0.1:1112/readyz
+```
+
+Use the configured API key for requests:
+
+```sh
+export ASR_API_KEY='...from config/secrets.toml...'
+curl -s -H "Authorization: Bearer $ASR_API_KEY"   http://127.0.0.1:1111/v1/models
+curl -s http://127.0.0.1:1112/healthz
+curl -s http://127.0.0.1:1112/readyz
+curl -s http://127.0.0.1:1112/metrics
+```
+
+To add or rotate an API key managed by the control plane, use `/admin/keys`
+(shown once) or the `/v1/admin/keys` API; no gateway restart is required. If
+`[worker].internal_token` changes in `config/secrets.toml`, restart both
+gateway and supervisor so new workers receive the matching token. Restarting
+the gateway reloads the `[admin]` bootstrap key and invalidates in-memory admin
+UI sessions:
+
+```sh
+sudo docker compose --project-directory /opt/asr-server \
+  -f /opt/asr-server/compose.runtime.yaml restart gateway
+```
+
+Manage the stack with direct Compose commands:
+
+```sh
+docker compose --project-directory /opt/asr-server \
+  -f /opt/asr-server/compose.runtime.yaml ps --all
+docker compose --project-directory /opt/asr-server \
+  -f /opt/asr-server/compose.runtime.yaml logs --tail 200 --no-color gateway supervisor
+docker compose --project-directory /opt/asr-server \
+  -f /opt/asr-server/compose.runtime.yaml down --timeout 30
+```
+
+The services use `restart: unless-stopped`; enable Docker at boot. If a port is
+already bound, edit only `stack.toml` ports and rerun `launch_stack.py` (do not
+edit `compose.runtime.yaml` or `config/gateway.toml` by hand). Shared state is
+under `state/` in the stack directory (`<stack-root>/state`, owned
+`10001:10001`, mode `0750`); job retention, `/metrics`, `/v1/admin`, logs, and
+backup guidance in section 6 of the legacy workflow apply with these new paths.
+For a small backup, stop the stack and archive `state/`, `config/secrets.toml`,
+`stack.toml`, and `templates/` (keep secrets mode `0600` and store them
+separately); model weights and Docker images are not part of the backup.
+
+### 6. Admin UI, key rotation, model imports, and network security
+
+The gateway serves a server-rendered admin UI at `/admin` for operators with
+the `[admin]` bootstrap key. Log in with that key; sessions are in-memory
+(restarting the gateway logs everyone out), cookies are HttpOnly/SameSite,
+mutating forms are CSRF-protected, and failed logins are rate-limited per
+client IP. The UI includes Overview, Models, API Keys, Jobs, Errors, Audit,
+and API Reference pages; the same operations are available as the documented
+`/v1/admin/*` JSON API with `Authorization: Bearer <admin-key>`. The API
+Reference page covers the public gateway API, `/v1/admin`, ops endpoints, and
+read-only supervisor/worker internal contract summaries with copyable curl
+examples. Public FastAPI docs endpoints (`/docs`, `/redoc`, `/openapi.json`)
+are disabled by default (`expose_docs = false`).
+
+- **Models and imports:** the control database is authoritative for enable
+  and disable toggles. Enabling validates the complete manifest and starts the
+  worker when `preload = true` (otherwise lazily); disabling drains active and
+  queued work before stopping the worker, and force-stop cancels queued/running
+  jobs. The Models page validates, previews, and applies a pasted/uploaded
+  manifest with previewed merge by model ID: new definitions are added, changed
+  fields are updated, UI toggles are preserved unless preview explicitly
+  applies them, and definitions missing from the TOML are retained and flagged
+  "not in TOML" (never auto-deleted). Invalid changes are blocked. Changed
+  specs for enabled models drain, stop, sync, and recreate workers. The gateway
+  pushes the validated catalog to the authenticated internal supervisor sync
+  endpoint before committing the database; if the supervisor is unavailable the
+  request returns `503` and no change is applied, with automatic re-push once
+  readiness recovers.
+- **API keys:** create keys in `/admin/keys`; the secret `asr_<public_id>_<secret>`
+  is shown once and only its hash is stored. Each key has an immutable key ID
+  (used for auth, jobs, and rate limits), an editable label, canonical allowed
+  models (empty list denies all), rate limit (default 60/min), and optional UTC
+  expiry. Rotate a key with a default 24-hour grace period (configurable up to
+  7 days, or immediate) so old and new secrets work during the window; end the
+  grace window early when clients migrate. Revocation tombstones the key,
+  rejects new calls immediately, and drains accepted jobs by default; explicit
+  "revoke and cancel jobs" cancels queued/running jobs. Expired keys are
+  rejected and retained (never auto-deleted) and logged to the audit log.
+  Legacy `[api].keys` entries imported from `secrets.toml` keep their stable
+  key IDs when rotated. Label reuse never inherits old jobs because ownership
+  uses the immutable key ID with a label snapshot.
+- **Jobs and audit:** the Jobs page lists all jobs with filters and supports
+  admin cancel/delete only (no retry). The Audit page shows a bounded SQLite
+  audit trail (default 90 days and 10,000 rows, configurable via
+  `[admin] audit_retention_days` and `audit_max_rows`) for login success/failure,
+  logout/logout-all, model mutations/imports, key lifecycle/expiry events, and
+  job actions with timestamp, admin label, session ID, target, and outcome.
+  Secrets and request bodies are never written to the audit log.
+- **TLS and trusted proxies:** the gateway listener is plain HTTP by default
+  and has no bundled TLS terminator. Do not expose `/admin` or `/v1/admin` on
+  an untrusted network over plain HTTP because the admin login form/API sends
+  the `[admin]` key. For remote administration use an SSH tunnel to the
+  loopback listener, for example
+  `ssh -L 1111:127.0.0.1:1111 operator@target`, or terminate TLS at a
+  reverse proxy in front of the gateway. When serving behind HTTPS, set
+  `[admin] cookie_secure = true` and list the proxy addresses in
+  `[admin] trusted_proxies = ["..."]` in `config/gateway.toml` so the UI uses
+  the forwarded client IP for login throttling; otherwise `X-Forwarded-For`
+  is ignored. Keep the ops listener on host `127.0.0.1`. A non-loopback plain
+  HTTP deployment should only be used on an isolated trusted network and logs
+  the login warning; `/admin` and `/v1/admin` responses are `Cache-Control:
+  no-store` with a strict `'self'` Content-Security-Policy and vendored HTMX/JS
+  assets (no CDN).
+
+Configure optional admin settings in `config/gateway.toml`:
+
+```toml
+[admin]
+cookie_secure = false
+trusted_proxies = []
+session_idle_seconds = 1800
+session_absolute_seconds = 28800
+login_max_failures = 5
+login_window_seconds = 900
+audit_retention_days = 90
+audit_max_rows = 10000
+
+expose_docs = false
+```
+
+### 7. Minimal-package release checks
+
+1. **Connected build host:** run `python3 scripts/package_stack.py --force
+   --archive dist/asr-stack/asr-stack-code.tar.gz`, confirm the output tree and
+   archive match the layout above (tiny archive, empty `models/`,
+   `config/secrets.toml` mode `0600` with generated `[admin]`, no
+   images/weights/`__pycache__`), and see that a repeated build with
+   preserved/supplied secrets has the same SHA-256.
+2. **Air-gapped target:** extract, populate `models/` (or set `models_dir`),
+   verify required Docker images are loaded, optionally adjust
+   `config/secrets.toml` before first launch, run `python3 launch_stack.py
+   --verify-only`, then `sudo python3 launch_stack.py`. Confirm `/readyz`,
+   `/metrics`, admin UI login at `/admin` with the generated `[admin]` key,
+   preview/apply of a model import, key creation and rotation, an authenticated
+   transcription request, reboot recovery, and key rotation without internet
+   access.
+
+## Legacy full-image bundle workflow (optional)
+
+The remainder of this runbook documents the self-contained full-image bundle
+path using `scripts/build_offline_bundle.py`, `compose.prod.yaml`, image
+tarballs, and its verification/preflight scripts. Use it only when images must
+be transferred as archives instead of already being present on the target.
+
+### 1. Build the offline bundle on a connected Linux host
 
 Prerequisites on the connected build machine:
 
@@ -75,7 +440,7 @@ The resulting bundle layout is verified and checksummed:
 The builder rejects attempts to assemble weights (`.safetensors`, `.gguf`,
 etc.), concrete secrets/config files, state directories, or symlinks.
 
-### 1.1 Pinned images, lockfiles, and rebuilding with alternate pins
+#### 1.1 Pinned images, lockfiles, and rebuilding with alternate pins
 
 Each `docker/*.Dockerfile` pins its base image by digest (or version + digest
 for `vllm/vllm-openai:v0.35.0`), direct runtime package versions, and installs
@@ -136,7 +501,7 @@ different driver, do it on the connected build host before bundling:
    (`REQUIRED_DRIVER_MAJOR`, `REQUIRED_CUDA_MAJOR`) and its tests, and be
    validated on real GPUs. Older drivers are not supported by default.
 
-## 2. Transfer the bundle to the air-gapped target
+### 2. Transfer the bundle to the air-gapped target
 
 Copy either the verified directory tree or the archive over approved media or an
 internal transfer path. For example:
@@ -169,7 +534,7 @@ load/start scripts automatically use the same verification mode). It ignores
 only those four operator config overlays while still verifying every bundled
 file, image checksum, and exclusion rule.
 
-## 3. Prepare complete offline Hugging Face snapshots on a connected machine
+### 3. Prepare complete offline Hugging Face snapshots on a connected machine
 
 On a connected machine with access to Hugging Face, download each model to a
 real directory (not a cache symlink). For reproducible releases, pin the model
@@ -197,7 +562,7 @@ rsync -a /srv/models/ target:/models/
 ssh target 'sudo chmod -R a+rX /models'
 ```
 
-### Required snapshot contents and BF16-only baseline
+#### Required snapshot contents and BF16-only baseline
 
 The workers validate snapshots read-only at startup and return a non-retryable
 `invalid_snapshot` error on missing/unreadable/malformed files. Preflight also
@@ -258,7 +623,7 @@ absolute read-only bind mount to both `gateway` and `supervisor` in
 `compose.yaml`; paths in the manifest are host absolute paths and must match
 inside the containers.
 
-## 4. Prepare configs, secrets, manifest, and state on the target
+### 4. Prepare configs, secrets, manifest, and state on the target
 
 ```sh
 cd /opt/asr-offline-bundle
@@ -354,7 +719,7 @@ you the exact `sudo install`/`chown`/`chmod` command to run. If you change the
 bind mounts in `compose.yaml` (and the supervisor/worker host path contract)
 to use the same absolute path.
 
-## 5. Preflight, load images, and start the stack
+### 5. Preflight, load images, and start the stack
 
 Run preflight first. It is read-only (no host modification; only an ephemeral
 local port-bind availability check) and reports one actionable line per check,
@@ -477,7 +842,7 @@ Verify with `scripts/status_stack.py` after reboot. If the stack was explicitly
 stopped with `stop_stack.py` (`docker compose down` removes the containers),
 start it again with `scripts/start_stack.py`.
 
-### GPU smoke and load checks
+#### GPU smoke and load checks
 
 After the stack is ready with real model weights, run the bundled GPU smoke and
 load checks through the public gateway API. They run offline, require only
@@ -542,9 +907,9 @@ non-network validation, selection, metrics, and error/redaction logic with fake
 transports and no GPU or weights; real execution on the target host with real
 models is a documented release check (section 8).
 
-## 6. Logs, metrics, admin API, retention, and backups
+### 6. Logs, metrics, admin API, retention, and backups
 
-### Logs
+#### Logs
 
 Gateway, supervisor, and workers emit structured JSON lines on stdout with
 timestamps, levels, `component`, `request_id`, `model_id`, `job_id`,
@@ -570,13 +935,13 @@ logged.
   ... --audio ...` (see `docs/supervisor.md`) and `scripts/check_worker_*.py`
   for per-worker GPU acceptance checks.
 
-### Ops probes and metrics
+#### Ops probes and metrics
 
 The ops listener is published only on host `127.0.0.1:9090`:
 
 ```sh
 curl -s http://127.0.0.1:9090/healthz   # gateway liveness
-curl -s http://127.0.0.1:9090/readyz    # state, SQLite DB, manifest, supervisor
+curl -s http://127.0.0.1:9090/readyz    # state, SQLite DBs, catalog sync, supervisor
 curl -s http://127.0.0.1:9090/metrics   # Prometheus text format
 ```
 
@@ -588,10 +953,18 @@ durations, processed chunks, retries, and failures with bounded labels (never
 API keys or request/job IDs). Scrape it from localhost or forward it through
 your approved monitoring path; do not expose the ops port publicly.
 
-### Admin API
+#### Admin UI and API
+
+The browser admin UI is served by the gateway on the public listener at
+`/admin` (log in with the `[admin]` bootstrap key from `config/secrets.toml`)
+and calls the same service layer as the JSON API under `/v1/admin`. Both are
+disabled (`404`) when `[admin]` is absent. The full endpoint contract, schemas,
+live model data, and copyable curl examples are available on the UI's API
+Reference page and `GET /v1/admin/catalog`; public FastAPI docs endpoints are
+disabled unless `expose_docs = true`.
 
 Admin routes are served on the public gateway listener under `/v1/admin` and
-require the optional `[admin]` key from `config/secrets.toml` as
+require the `[admin]` key from `config/secrets.toml` as
 `Authorization: Bearer <admin-key>`. If no admin key is configured, admin
 routes return `404`; regular API keys receive `403`; invalid/missing admin
 credentials receive `401`.
@@ -599,11 +972,21 @@ credentials receive `401`.
 ```sh
 export ASR_ADMIN_KEY='...from secrets.toml...'
 curl -s -H "Authorization: Bearer $ASR_ADMIN_KEY" \
+  http://127.0.0.1:8080/v1/admin/overview
+curl -s -H "Authorization: Bearer $ASR_ADMIN_KEY" \
   http://127.0.0.1:8080/v1/admin/models
+curl -s -H "Authorization: Bearer $ASR_ADMIN_KEY" \
+  http://127.0.0.1:8080/v1/admin/models/catalog
+curl -s -H "Authorization: Bearer $ASR_ADMIN_KEY" \
+  http://127.0.0.1:8080/v1/admin/keys
 curl -s -H "Authorization: Bearer $ASR_ADMIN_KEY" \
   http://127.0.0.1:8080/v1/admin/jobs
 curl -s -H "Authorization: Bearer $ASR_ADMIN_KEY" \
   http://127.0.0.1:8080/v1/admin/errors
+curl -s -H "Authorization: Bearer $ASR_ADMIN_KEY" \
+  http://127.0.0.1:8080/v1/admin/audit
+curl -s -H "Authorization: Bearer $ASR_ADMIN_KEY" \
+  http://127.0.0.1:8080/v1/admin/catalog
 curl -s -X POST -H "Authorization: Bearer $ASR_ADMIN_KEY" \
   http://127.0.0.1:8080/v1/admin/models/voxtral-mini-3b/preload
 curl -s -X POST -H "Authorization: Bearer $ASR_ADMIN_KEY" \
@@ -611,12 +994,17 @@ curl -s -X POST -H "Authorization: Bearer $ASR_ADMIN_KEY" \
 ```
 
 Admin endpoints include model/worker state (`/v1/admin/models`, aliases
-`/workers`/`/state`), single-model status, idempotent preload/unload, paginated
-job listing, and recent errors. Preload/unload return `503` with `Retry-After`
-when the supervisor is unavailable or startup fails. See `docs/supervisor.md`
-for the full table and per-worker endpoints.
+`/workers`/`/state`), single-model status, idempotent preload/unload, model
+catalog enable/disable/force-stop, import preview/apply, API key
+create/edit/rotate/revoke, admin job cancel/delete, audit/error listing, and
+the API catalog. Model mutations and import preview/apply sync the catalog to
+the supervisor and return `503` without applying changes when the supervisor
+is unavailable; preload/unload return `503` with `Retry-After` when the
+supervisor is unavailable or startup fails. See `docs/supervisor.md` for the
+full table and per-worker endpoints, and the "Admin UI, key rotation, model
+imports, and network security" section above for TLS/SSH-tunnel guidance.
 
-### Retention
+#### Retention
 
 Async job retention is configured in `config/gateway.toml`:
 
@@ -634,7 +1022,7 @@ store (`/var/lib/asr/jobs.sqlite3`) retains terminal metadata until
 `retention_seconds`. Tune retention to balance transcript history against state
 disk usage, and monitor free space on the state filesystem.
 
-### Backups of state and secrets
+#### Backups of state and secrets
 
 Back up configuration, secrets, and the shared state directory. Model weights
 and loaded Docker images can be recreated/re-copied from their sources and do
@@ -662,12 +1050,17 @@ ownership `10001:10001` and mode `0750` (`sudo chown -R 10001:10001
 /var/lib/asr`), restoring `config/*.toml` (secrets `chown 10001:10001`, `chmod
 600`), running `scripts/verify_bundle.py` if the bundle is new, and starting
 with `scripts/start_stack.py`. Verify `/readyz` and a test inference after
-restore. Rotate API/admin/internal keys after any suspected secrets exposure by
-editing `config/secrets.toml` (maintain `0600`/UID `10001`) and restarting the
-stack so gateway, supervisor, and newly created workers pick up the new
-internal token; existing clients need the new API keys.
+restore. The state directory includes the authoritative `control.sqlite3`
+(model toggles, managed API keys, audit log) alongside `jobs.sqlite3`; keep
+`control.sqlite3` and `-wal`/`-shm` together in backups. Rotate managed API
+keys through `/admin/keys` or `/v1/admin/keys` (with an optional grace window)
+after any suspected exposure. Rotate the `[admin]` or `[worker].internal_token`
+bootstrap values by editing `config/secrets.toml` (maintain `0600`/UID
+`10001`) and restarting the stack so gateway, supervisor, and newly created
+workers pick up the new internal token; legacy API keys imported by label do
+not update from `secrets.toml` after first import.
 
-## 7. Troubleshooting
+### 7. Troubleshooting
 
 | Symptom | Action |
 | --- | --- |
@@ -695,7 +1088,7 @@ internal token; existing clients need the new API keys.
 | `smoke_models.py` reports `[FAIL]` or no compatible fixture | Confirm the model is enabled and its declared `languages` match bundled fixtures (`en`, `fr`, `ar`/`ary`), pass `--fixture MODEL=[LANG:]PATH` for other languages/dialects, and check gateway/worker logs. Verify `--base-url`, API key, and timeout; the script exits non-zero on any failure and redacts keys. |
 | `load_test.py` threshold failure or job timeout | Inspect the reported error details and queue/processing/latency percentiles, adjust concurrency or request/job timeouts only after checking GPU/worker capacity, and choose release thresholds via `--max-error-rate`, `--max-p50-ms`/`--max-p95-ms`/`--max-p99-ms`, and `--min-throughput`. Cancelled subset jobs are reported separately from errors. |
 
-## 8. Release checks
+### 8. Release checks
 
 The default test suite (`uv run pytest`, `uv run mypy`, `uv run ruff check .`)
 runs script syntax/unit checks and dry-run/preflight/stack tests with fake

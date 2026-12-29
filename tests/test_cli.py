@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import httpx
+import pytest
 
 from tests.support import API_KEY, free_port, write_gateway_files
 
@@ -82,3 +83,58 @@ def test_gateway_process_starts_from_files_and_logs_json(
     assert any(record.get("status_code") == 200 for record in records)
     assert API_KEY not in stdout
     assert API_KEY not in stderr
+
+
+def test_insecure_admin_transport_warning(
+    tmp_path: Path, worker_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from asr_gateway.config import load_settings
+    from asr_gateway.main import warn_if_insecure_admin_transport
+
+    loopback = write_gateway_files(
+        tmp_path / "loopback", worker_url=worker_url, admin_key="sk-admin-key"
+    )
+    settings = load_settings(loopback.config, loopback.secrets)
+    with caplog.at_level("WARNING", logger="asr_gateway.startup"):
+        warn_if_insecure_admin_transport(settings)
+    assert not any(
+        getattr(record, "event", None) == "admin.insecure_transport"
+        for record in caplog.records
+    )
+
+    exposed = write_gateway_files(
+        tmp_path / "exposed", worker_url=worker_url, admin_key="sk-admin-key"
+    )
+    exposed.config.write_text(
+        exposed.config.read_text(encoding="utf-8").replace(
+            'host = "127.0.0.1"', 'host = "0.0.0.0"', 1
+        ),
+        encoding="utf-8",
+    )
+    exposed_settings = load_settings(exposed.config, exposed.secrets)
+    with caplog.at_level("WARNING", logger="asr_gateway.startup"):
+        warn_if_insecure_admin_transport(exposed_settings)
+    warnings = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "admin.insecure_transport"
+    ]
+    assert len(warnings) == 1
+    assert "cookie_secure" in warnings[0].getMessage()
+
+    # Secure cookies suppress the warning even on a non-loopback bind.
+    exposed.config.write_text(
+        exposed.config.read_text(encoding="utf-8").replace(
+            'host = "0.0.0.0"', 'host = "0.0.0.0"'
+        )
+        + "\n[admin]\ncookie_secure = true\n",
+        encoding="utf-8",
+    )
+    secure_settings = load_settings(exposed.config, exposed.secrets)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="asr_gateway.startup"):
+        warn_if_insecure_admin_transport(secure_settings)
+    assert not any(
+        getattr(record, "event", None) == "admin.insecure_transport"
+        for record in caplog.records
+    )

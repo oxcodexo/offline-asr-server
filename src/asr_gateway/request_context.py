@@ -6,9 +6,14 @@ from typing import cast
 
 from fastapi import Request
 
+from asr_gateway.admin_sessions import AdminSessionManager
+from asr_gateway.audit import AuditService
+from asr_gateway.catalog import CatalogService
 from asr_gateway.config import Settings
+from asr_gateway.control_store import ControlStore
 from asr_gateway.job_manager import JobManager
 from asr_gateway.job_store import JobStore
+from asr_gateway.keys import KeyService
 from asr_gateway.manifest import ModelRegistry
 from asr_gateway.metrics import Metrics
 from asr_gateway.observability import RecentErrorStore
@@ -21,6 +26,26 @@ from asr_gateway.worker_router import WorkerRouter
 
 def get_worker_router(request: Request) -> WorkerRouter:
     return cast(WorkerRouter, request.app.state.worker_router)
+
+
+def get_control_store(request: Request) -> ControlStore:
+    return cast(ControlStore, request.app.state.control_store)
+
+
+def get_key_service(request: Request) -> KeyService:
+    return cast(KeyService, request.app.state.key_service)
+
+
+def get_audit_service(request: Request) -> AuditService:
+    return cast(AuditService, request.app.state.audit_service)
+
+
+def get_catalog_service(request: Request) -> CatalogService:
+    return cast(CatalogService, request.app.state.catalog_service)
+
+
+def get_admin_sessions(request: Request) -> AdminSessionManager:
+    return cast(AdminSessionManager, request.app.state.admin_sessions)
 
 
 def get_settings(request: Request) -> Settings:

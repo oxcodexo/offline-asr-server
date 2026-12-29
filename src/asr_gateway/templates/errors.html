@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Errors — ASR Gateway Admin{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Recent errors</h1>
+    <p class="muted">Bounded in-memory error summaries from gateway requests.</p>
+  </div>
+</div>
+<section class="panel">
+  <form method="get" action="/admin/errors" class="filters">
+    <label>Model
+      <input name="model" type="text" value="{{ model_filter }}" placeholder="model ID or alias">
+    </label>
+    <button type="submit" class="btn">Filter</button>
+    <a class="btn" href="/admin/errors">Reset</a>
+  </form>
+  {% if errors %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Time</th><th>Code</th><th>Message</th><th>Model</th><th>Job</th><th>Request</th></tr></thead>
+      <tbody>
+        {% for error in errors %}
+        <tr>
+          <td class="small">{{ error.timestamp|ts }}</td>
+          <td><code>{{ error.code }}</code></td>
+          <td>{{ error.message }}</td>
+          <td><code>{{ error.model_id or "—" }}</code></td>
+          <td><code>{{ error.job_id or "—" }}</code></td>
+          <td class="small"><code>{{ error.request_id }}</code></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted empty">No recent errors.</p>
+  {% endif %}
+</section>
+{% endblock %}

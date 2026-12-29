@@ -90,16 +90,28 @@ request-triggered worker creation, health, transcription, and idle removal.
 
 ## Offline deployment
 
-For the air-gapped Ubuntu target, `compose.prod.yaml` is the image-only production Compose
-definition (no build directives, `pull_policy: never`). `scripts/build_offline_bundle.py` builds
-the pinned gateway, supervisor, and three worker images on a connected Linux host and assembles a
-verified offline bundle with compressed image tarballs, `compose.yaml`, example configs, scripts,
-docs, and SHA-256 checksums. On the target, `scripts/preflight.py --dry-run` or the real preflight
-validates the host, then `scripts/load_images.py`, `scripts/start_stack.py`, `scripts/status_stack.py`,
-`scripts/logs_stack.py`, and `scripts/stop_stack.py` manage the stack. On the target with real
-weights, `scripts/smoke_models.py` checks all enabled models with bundled speech fixtures and
+For the air-gapped Ubuntu target, the current minimal code-only stack is built reproducibly with
+`scripts/package_stack.py`, producing an `asr-server/` folder/archive containing `launch_stack.py`,
+canonical `stack.toml`, config templates, an empty `models/` directory, and a pre-created
+`config/secrets.toml`. Existing Docker images and model snapshots are expected on the target; no
+images or weights are shipped. Edit `stack.toml` for the API/ops ports (defaults `1111`/`1112`) and
+models directory, add API keys in `config/secrets.toml`, and launch with `sudo python3 launch_stack.py`
+on the target. First-run secrets include a generated `[admin]` bootstrap key for the browser admin UI
+at `/admin` and the `/v1/admin` JSON API (models, API keys, jobs, errors, audit, and the full API
+reference); use an SSH tunnel or TLS reverse proxy, never expose `/admin` on untrusted plain HTTP.
+The authoritative model/key/audit state lives in `state/control.sqlite3`, seeded once from
+`models.toml` and managed through the UI/API (including previewed TOML imports and key rotation).
+The legacy full-image bundle workflow remains available for explicitly transferring
+images: `compose.prod.yaml` is the image-only production Compose definition (no build directives,
+`pull_policy: never`), and `scripts/build_offline_bundle.py` builds the pinned gateway, supervisor,
+and three worker images on a connected Linux host and assembles a verified offline bundle with
+compressed image tarballs, `compose.yaml`, example configs, scripts, docs, and SHA-256 checksums.
+On the target, `scripts/preflight.py --dry-run` or the real preflight validates the host, then
+`scripts/load_images.py`, `scripts/start_stack.py`, `scripts/status_stack.py`, `scripts/logs_stack.py`,
+and `scripts/stop_stack.py` manage the legacy stack. On the target with real weights,
+`scripts/smoke_models.py` checks all enabled models with bundled speech fixtures and
 `scripts/load_test.py` benchmarks concurrent sync/async traffic with latency percentiles and
-thresholds. See
-`docs/deployment.md` for the complete bundle transfer, offline Hugging Face snapshot preparation
-(including Voxtral `params.json`/`tekken.json` and BF16-only baseline), secrets, GPU placement and
-reservations, backups, retention, metrics/admin API, troubleshooting, and release checks.
+thresholds. See `docs/deployment.md` for the reproducible minimal package layout, transfer,
+offline Hugging Face snapshot preparation (including Voxtral `params.json`/`tekken.json` and
+BF16-only baseline), secrets, admin UI/key management/model imports and TLS guidance, GPU placement
+and reservations, backups, retention, metrics/admin API, troubleshooting, and release checks.

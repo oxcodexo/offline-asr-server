@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Overview — ASR Gateway Admin{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Overview</h1>
+    <p class="muted">Live gateway, catalog, and job state.</p>
+  </div>
+  <button type="button" class="btn" hx-get="/admin/_overview" hx-target="#overview-panel" hx-swap="innerHTML">Refresh</button>
+</div>
+{% if legacy_notice %}
+<div class="notice notice-warning">
+  <strong>Legacy API keys imported.</strong>
+  {{ legacy_notice.count }} key(s) from <code>secrets.toml</code> were imported into the control database on first start.
+  After import, <code>[api].keys</code> is ignored. Manage keys in <a href="/admin/keys">API Keys</a>.
+  <form method="post" action="/admin/keys/legacy-notice/ack" class="inline">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <button type="submit" class="btn btn-small">Acknowledge</button>
+  </form>
+</div>
+{% endif %}
+<div id="overview-panel" hx-get="/admin/_overview" hx-trigger="every 15s" hx-swap="innerHTML">
+  {% include "_overview.html" %}
+</div>
+{% endblock %}

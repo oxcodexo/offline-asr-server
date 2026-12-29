@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in — ASR Gateway Admin</title>
+  <link rel="stylesheet" href="/admin/static/app.css">
+  <script src="/admin/static/app.js" defer></script>
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="brand">
+      <span class="brand-mark">ASR</span>
+      <span class="brand-title">Gateway Admin</span>
+    </div>
+    <h1>Sign in</h1>
+    <p class="muted">Use the configured <code>[admin]</code> bootstrap key.</p>
+    {% if error %}
+    <div class="flash flash-error" role="alert">{{ error }}</div>
+    {% endif %}
+    <form method="post" action="/admin/login" class="stack">
+      <label for="key">Admin key</label>
+      <input id="key" name="key" type="password" autocomplete="current-password" required autofocus>
+      <button type="submit" class="btn btn-primary">Sign in</button>
+    </form>
+    <p class="muted small">
+      The key is verified against <code>secrets.toml</code>; it is never stored in
+      the browser or logged. Session cookies are HttpOnly and SameSite=Lax.
+    </p>
+  </main>
+</body>
+</html>

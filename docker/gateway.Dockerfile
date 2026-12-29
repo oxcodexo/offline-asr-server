@@ -15,6 +15,7 @@ RUN python -m pip install --no-cache-dir --upgrade -c /tmp/constraints.txt \
         "pip==26.3.1" "setuptools==84.2.1" "wheel==0.48.0" \
     && python -m pip install --no-cache-dir -c /tmp/constraints.txt \
         "fastapi==0.168.4" \
+        "jinja2==3.1.6" \
         "pydantic==2.14.4" \
         "uvicorn[standard]==0.58.0" \
         "httpx==0.29.0" \
@@ -29,6 +30,7 @@ RUN python -m pip install --no-cache-dir --no-deps .
 
 RUN python -c "from importlib.metadata import version; \
     assert version('fastapi') == '0.168.4'; \
+    assert version('jinja2') == '3.1.6'; \
     assert version('pydantic') == '2.14.4'; \
     assert version('uvicorn') == '0.58.0'; \
     assert version('httpx') == '0.29.0'; \

@@ -247,6 +247,19 @@ class VadSettings(BaseModel):
         )
 
 
+class AdminSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cookie_secure: bool = False
+    trusted_proxies: list[str] = Field(default_factory=list)
+    session_idle_seconds: float = Field(default=1800.0, gt=0)
+    session_absolute_seconds: float = Field(default=28800.0, gt=0)
+    login_max_failures: int = Field(default=5, ge=1)
+    login_window_seconds: float = Field(default=900.0, gt=0)
+    audit_retention_days: int = Field(default=90, ge=1)
+    audit_max_rows: int = Field(default=10000, ge=100)
+
+
 class GatewaySettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -259,6 +272,8 @@ class GatewaySettings(BaseModel):
     jobs: JobsSettings = Field(default_factory=JobsSettings)
     url_fetch: UrlFetchSettings = Field(default_factory=UrlFetchSettings)
     vad: VadSettings = Field(default_factory=VadSettings)
+    admin: AdminSettings = Field(default_factory=AdminSettings)
+    expose_docs: bool = False
     manifest: ManifestSettings
 
 
@@ -358,6 +373,7 @@ class ApiPrincipal:
     label: str
     allowed_models: frozenset[str] | None = None
     rate_limit_per_minute: int = DEFAULT_RATE_LIMIT_PER_MINUTE
+    key_id: str | None = None
 
     def allows_model(self, model_id: str, aliases: Sequence[str] = ()) -> bool:
         if self.allowed_models is None:
