@@ -275,6 +275,21 @@ def test_health_and_capabilities_require_internal_token(tmp_path: Path) -> None:
         "adapters": ["voxtral-vllm"],
         "supports_segments": True,
         "supports_language": True,
+        "capabilities": {
+            "segments": True,
+            "word_timestamps": False,
+            "diarization": False,
+            "translation": False,
+            "speech_translation_targets": [],
+            "language_detection": False,
+            "prompt_support": False,
+            "streaming": False,
+            "alignment": False,
+            "refinement": False,
+            "vocal_isolation": False,
+            "dictation_readiness": False,
+        },
+        "languages": [],
     }
     assert transcribe_unauthorized.status_code == 401
 
@@ -452,9 +467,7 @@ def test_transcribe_validates_wave_shape_and_duration(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     runtime = RecordingRuntime()
     app = create_worker_app(config, runtime=runtime)
-    wrong_rate = write_chunk_wav(
-        tmp_path / "wrong-rate.wav", 1.0, sample_rate=44_100
-    )
+    wrong_rate = write_chunk_wav(tmp_path / "wrong-rate.wav", 1.0, sample_rate=44_100)
     stereo = write_chunk_wav(tmp_path / "stereo.wav", 1.0, channels=2)
     eight_bit = write_chunk_wav(tmp_path / "eight-bit.wav", 1.0, sample_width=1)
     mismatched = write_chunk_wav(tmp_path / "mismatched.wav", 2.0)
@@ -704,9 +717,7 @@ def test_worker_logs_worker_model_request_ids_without_transcript_or_token(
     ]
     assert completed
     transcribe_log = next(
-        record
-        for record in completed
-        if record.get("request_id") == "log-request-123"
+        record for record in completed if record.get("request_id") == "log-request-123"
     )
     assert transcribe_log["component"] == "worker-vllm"
     assert transcribe_log["worker_id"] == "worker-vllm-test"

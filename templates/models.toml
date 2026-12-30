@@ -12,8 +12,13 @@
 # oversubscription; it turns the reservation error into a startup warning.
 #
 # Known adapters: fake, fihria, moulsot, voxtral-vllm, voxtral-realtime,
-# hf-generic. Known capabilities: segments, word_timestamps, diarization,
-# translation, native_long_form.
+# hf-generic. Known capabilities (defaults in parentheses): segments (true),
+# word_timestamps (false), diarization (false), translation (false),
+# speech_translation_targets ([]), language_detection (false),
+# prompt_support (false), streaming (false), alignment (false),
+# refinement (false), vocal_isolation (false), dictation_readiness (false).
+# word_timestamps and diarization require segments = true; translation requires
+# a non-empty speech_translation_targets list and vice versa.
 
 allow_gpu_oversubscription = false
 

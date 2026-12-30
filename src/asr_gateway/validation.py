@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
+from asr_gateway.capabilities import (
+    CapabilityViolation,
+    check_requested_capabilities,
+)
 from asr_gateway.config import ApiPrincipal
 from asr_gateway.errors import ApiError
 from asr_gateway.languages import normalize_language_hint
@@ -43,7 +48,13 @@ def ensure_model_allowed(principal: ApiPrincipal, model: ModelEntry) -> None:
         )
 
 
-def validate_language_hint(model: ModelEntry, raw_hint: str | None) -> str | None:
+def validate_language_hint(
+    model: ModelEntry,
+    raw_hint: str | None,
+    *,
+    languages: Sequence[str] | None = None,
+    languages_restricted: bool | None = None,
+) -> str | None:
     try:
         hint = normalize_language_hint(raw_hint)
     except ValueError as exc:
@@ -56,12 +67,21 @@ def validate_language_hint(model: ModelEntry, raw_hint: str | None) -> str | Non
 
     if hint is None:
         return None
-    if model.languages and hint not in model.languages:
-        supported = ", ".join(model.languages)
+    supported_languages = list(model.languages if languages is None else languages)
+    restricted = (
+        bool(supported_languages)
+        if languages_restricted is None
+        else languages_restricted
+    )
+    supported = bool(supported_languages) and (
+        hint in supported_languages or (hint == "ary" and "ar" in supported_languages)
+    )
+    if restricted and not supported:
+        rendered = ", ".join(supported_languages)
         raise ApiError(
             422,
             f"Language {hint!r} is not supported by model {model.id!r}. "
-            f"Declared languages: {supported}.",
+            f"Declared languages: {rendered}.",
             code="unsupported_language",
             param="language",
         )
@@ -76,46 +96,42 @@ def validate_requested_capabilities(
     diarize: bool,
     task: str,
     translation: bool,
+    prompt: str | None = None,
+    stream: bool = False,
+    target_language: str | None = None,
+    alignment: bool = False,
+    refinement: bool = False,
+    vocal_isolation: bool = False,
+    dictation: bool = False,
+    language_detection: bool = False,
+    language: str | None = None,
+    capabilities: Mapping[str, Any] | None = None,
+    languages: Sequence[str] | None = None,
 ) -> None:
-    granularities = [
-        item.strip().lower()
-        for item in timestamp_granularities
-        if item and item.strip()
-    ]
-    unsupported = [item for item in granularities if item != "segment"]
-    if unsupported:
-        requested = ", ".join(sorted(set(unsupported)))
-        raise ApiError(
-            422,
-            f"Unsupported timestamp granularity: {requested}. "
-            "Only segment-level timestamps are supported.",
-            code="unsupported_capability",
-            param="timestamp_granularities[]",
+    capability_map = model.capabilities if capabilities is None else capabilities
+    supported_languages = model.languages if languages is None else languages
+    try:
+        check_requested_capabilities(
+            capability_map,
+            model_label=model.id,
+            supported_languages=supported_languages,
+            timestamp_granularities=timestamp_granularities,
+            diarization=diarization,
+            diarize=diarize,
+            task=task,
+            translation=translation,
+            prompt=prompt,
+            stream=stream,
+            target_language=target_language,
+            alignment=alignment,
+            refinement=refinement,
+            vocal_isolation=vocal_isolation,
+            dictation=dictation,
+            language_detection=language_detection,
+            source_language=language,
         )
-    if "segment" in granularities and not model.capabilities.get("segments", False):
-        raise ApiError(
-            422,
-            f"Model {model.id!r} does not support segment timestamps.",
-            code="unsupported_capability",
-            param="timestamp_granularities[]",
-        )
-    if diarization or diarize:
-        raise ApiError(
-            422,
-            "Diarization is not supported.",
-            code="unsupported_capability",
-            param="diarization",
-        )
-
-    requested_task = task.strip().lower() or "transcribe"
-    if requested_task != "transcribe" or translation:
-        label = requested_task if requested_task != "transcribe" else "translate"
-        raise ApiError(
-            422,
-            f"Task {label!r} is not supported. Only 'transcribe' is supported.",
-            code="unsupported_capability",
-            param="task",
-        )
+    except CapabilityViolation as exc:
+        raise ApiError(422, exc.message, code=exc.code, param=exc.param) from None
 
 
 def parse_adapter_options(raw: str | None) -> dict[str, Any]:

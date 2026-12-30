@@ -17,24 +17,19 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from asr_gateway.capabilities import (
+    default_capabilities,
+    normalize_capabilities,
+)
 from asr_gateway.languages import canonicalize_languages
 from asr_gateway.toml_io import TomlFileError, read_toml
 
 logger = logging.getLogger("asr_gateway.manifest")
 
 MODEL_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-ALLOWED_CAPABILITIES = frozenset(
-    {"segments", "word_timestamps", "diarization", "translation", "native_long_form"}
-)
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
 DEFAULT_IDLE_TTL_SECONDS = 900
 DEFAULT_CHUNK_MAX_SECONDS = 30.0
-DEFAULT_CAPABILITIES: dict[str, bool] = {
-    "segments": True,
-    "word_timestamps": False,
-    "diarization": False,
-    "translation": False,
-}
 
 
 class ManifestError(Exception):
@@ -122,9 +117,7 @@ class ModelEntry:
     idle_ttl_seconds: int = DEFAULT_IDLE_TTL_SECONDS
     chunk_max_seconds: float = DEFAULT_CHUNK_MAX_SECONDS
     languages: list[str] = field(default_factory=list)
-    capabilities: dict[str, bool] = field(
-        default_factory=lambda: dict(DEFAULT_CAPABILITIES)
-    )
+    capabilities: dict[str, Any] = field(default_factory=default_capabilities)
     worker_concurrency: int = 1
     adapter_options: dict[str, Any] = field(default_factory=dict)
 
@@ -147,8 +140,7 @@ class ModelEntry:
             # The cross-field validator reports the indexed negative GPU ID;
             # keep direct construction from accepting an invalid list.
             raise ValueError(
-                "gpu_ids entries must be non-negative GPU IDs, "
-                f"got {unknown_gpu[0]}"
+                f"gpu_ids entries must be non-negative GPU IDs, got {unknown_gpu[0]}"
             )
         self.gpu_memory_utilization = _require_number(
             self.gpu_memory_utilization, "gpu_memory_utilization"
@@ -163,8 +155,7 @@ class ModelEntry:
         )
         if self.chunk_max_seconds <= 0.0:
             raise ValueError(
-                "chunk_max_seconds must be greater than 0, "
-                f"got {self.chunk_max_seconds}"
+                f"chunk_max_seconds must be greater than 0, got {self.chunk_max_seconds}"
             )
         if self.idle_ttl_seconds < 0:
             raise ValueError(
@@ -172,22 +163,16 @@ class ModelEntry:
             )
         if self.tensor_parallel_size < 1:
             raise ValueError(
-                "tensor_parallel_size must be at least 1, "
-                f"got {self.tensor_parallel_size}"
+                f"tensor_parallel_size must be at least 1, got {self.tensor_parallel_size}"
             )
         if self.worker_concurrency < 1:
             raise ValueError(
-                "worker_concurrency must be at least 1, "
-                f"got {self.worker_concurrency}"
+                f"worker_concurrency must be at least 1, got {self.worker_concurrency}"
             )
         self.languages = canonicalize_languages(self.languages)
-        unknown = sorted(set(self.capabilities) - ALLOWED_CAPABILITIES)
-        if unknown:
-            known = ", ".join(sorted(ALLOWED_CAPABILITIES))
-            names = ", ".join(repr(name) for name in unknown)
-            raise ValueError(f"unknown capability {names}; known capabilities: {known}")
-        if any(not isinstance(value, bool) for value in self.capabilities.values()):
-            raise ValueError("capabilities values must be booleans")
+        if not isinstance(self.capabilities, dict):
+            raise ValueError("capabilities must be a table")
+        self.capabilities = normalize_capabilities(self.capabilities)
         if not isinstance(self.adapter_options, dict):
             raise ValueError("adapter_options must be a table")
 
@@ -349,9 +334,7 @@ def _parse_manifest_data(raw: Any) -> Manifest:
 
         try:
             gpu_utilization = _require_number(
-                raw_model.get(
-                    "gpu_memory_utilization", DEFAULT_GPU_MEMORY_UTILIZATION
-                ),
+                raw_model.get("gpu_memory_utilization", DEFAULT_GPU_MEMORY_UTILIZATION),
                 "gpu_memory_utilization",
             )
         except ValueError as exc:
@@ -371,19 +354,19 @@ def _parse_manifest_data(raw: Any) -> Manifest:
             raise ManifestError(f"{prefix}: {exc}") from None
         if chunk_max_seconds <= 0.0:
             raise ManifestError(
-                f"{prefix}.chunk_max_seconds: must be greater than 0, "
-                f"got {chunk_max_seconds}"
+                f"{prefix}.chunk_max_seconds: must be greater than 0, got {chunk_max_seconds}"
             )
 
         tensor_parallel_size = raw_model.get("tensor_parallel_size", 1)
         if isinstance(tensor_parallel_size, bool) or not isinstance(
             tensor_parallel_size, int
         ):
-            raise ManifestError(f"{prefix}.tensor_parallel_size: value is not an integer")
+            raise ManifestError(
+                f"{prefix}.tensor_parallel_size: value is not an integer"
+            )
         if tensor_parallel_size < 1:
             raise ManifestError(
-                f"{prefix}.tensor_parallel_size: must be at least 1, "
-                f"got {tensor_parallel_size}"
+                f"{prefix}.tensor_parallel_size: must be at least 1, got {tensor_parallel_size}"
             )
 
         preload = raw_model.get("preload", False)
@@ -405,8 +388,7 @@ def _parse_manifest_data(raw: Any) -> Manifest:
             raise ManifestError(f"{prefix}.worker_concurrency: value is not an integer")
         if worker_concurrency < 1:
             raise ManifestError(
-                f"{prefix}.worker_concurrency: must be at least 1, "
-                f"got {worker_concurrency}"
+                f"{prefix}.worker_concurrency: must be at least 1, got {worker_concurrency}"
             )
 
         raw_languages = raw_model.get("languages", [])
@@ -415,20 +397,15 @@ def _parse_manifest_data(raw: Any) -> Manifest:
         ):
             raise ManifestError(f"{prefix}.languages: value is not a list of strings")
 
-        raw_capabilities = raw_model.get(
-            "capabilities", dict(DEFAULT_CAPABILITIES)
-        )
+        raw_capabilities = raw_model.get("capabilities", {})
         if not isinstance(raw_capabilities, dict) or any(
             not isinstance(key, str) for key in raw_capabilities
         ):
             raise ManifestError(f"{prefix}.capabilities: value is not a table")
-        capabilities: dict[str, bool] = {}
-        for key, value in raw_capabilities.items():
-            if not isinstance(value, bool):
-                raise ManifestError(
-                    f"{prefix}.capabilities.{key}: value is not a valid boolean"
-                )
-            capabilities[key] = value
+        try:
+            capabilities = normalize_capabilities(raw_capabilities)
+        except ValueError as exc:
+            raise ManifestError(f"{prefix}.capabilities: {exc}") from None
 
         adapter_options = raw_model.get("adapter_options", {})
         if not isinstance(adapter_options, dict) or any(
@@ -474,13 +451,13 @@ def load_manifest(path: Path, *, log_warnings: bool = True) -> Manifest:
     try:
         manifest = Manifest.model_validate(raw)
     except ManifestError as exc:
-        raise ManifestError(
-            f"invalid model manifest {path}: {exc}"
-        ) from None
+        raise ManifestError(f"invalid model manifest {path}: {exc}") from None
 
     if log_warnings:
         for warning in validate_manifest(manifest):
-            logger.warning(warning, extra={"event": "manifest.warning", "error": warning})
+            logger.warning(
+                warning, extra={"event": "manifest.warning", "error": warning}
+            )
     else:
         validate_manifest(manifest)
     return manifest
@@ -510,17 +487,13 @@ def validate_manifest(manifest: Manifest) -> list[str]:
 
 
 def _validate_capabilities(manifest: Manifest) -> None:
-    unsupported = ("word_timestamps", "diarization", "translation")
     for entry in manifest.models:
-        enabled_unsupported = [
-            name for name in unsupported if entry.capabilities.get(name, False)
-        ]
-        if enabled_unsupported:
-            listed = ", ".join(repr(name) for name in enabled_unsupported)
+        try:
+            normalize_capabilities(entry.capabilities)
+        except ValueError as exc:
             raise ManifestError(
-                f"model {entry.id!r} declares unsupported v1 capabilities: {listed}; "
-                "set them to false"
-            )
+                f"model {entry.id!r} declares invalid capabilities: {exc}"
+            ) from None
 
 
 def _validate_references(manifest: Manifest) -> None:
@@ -605,7 +578,8 @@ def _missing_snapshot_files(path: Path, spec: AdapterSpec) -> list[str]:
     if spec.weight_suffix is not None:
         try:
             has_weights = any(
-                candidate.name.endswith(spec.weight_suffix) and _readable_file(candidate)
+                candidate.name.endswith(spec.weight_suffix)
+                and _readable_file(candidate)
                 for candidate in path.iterdir()
             )
         except OSError as exc:
@@ -627,7 +601,9 @@ def _validate_reservations(manifest: Manifest) -> list[str]:
         if not entry.enabled:
             continue
         for gpu_id in entry.gpu_ids:
-            usage.setdefault(gpu_id, []).append((entry.id, entry.gpu_memory_utilization))
+            usage.setdefault(gpu_id, []).append(
+                (entry.id, entry.gpu_memory_utilization)
+            )
 
     warnings: list[str] = []
     for gpu_id in sorted(usage):
@@ -636,17 +612,14 @@ def _validate_reservations(manifest: Manifest) -> list[str]:
         if total <= 1.0 + 1e-9:
             continue
         breakdown = ", ".join(
-            f"{model_id}={utilization:.2f}"
-            for model_id, utilization in reservations
+            f"{model_id}={utilization:.2f}" for model_id, utilization in reservations
         )
         message = (
             f"GPU {gpu_id} is oversubscribed: enabled models reserve {total:.2f} "
             f"({breakdown}), exceeding the 1.0 gpu_memory_utilization budget"
         )
         if manifest.allow_gpu_oversubscription:
-            warnings.append(
-                message + " (allowed by allow_gpu_oversubscription = true)"
-            )
+            warnings.append(message + " (allowed by allow_gpu_oversubscription = true)")
         else:
             raise ManifestError(
                 message

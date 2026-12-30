@@ -25,11 +25,14 @@ from asr_contracts import (
     WorkerTranscribeResponse,
 )
 from asr_contracts.http import (
+    CAPABILITY_PROBE_HEADER,
+    CAPABILITY_PROBE_VALUE,
     http_error_code,
     parse_bearer_token,
     resolve_request_id,
     validate_request_id,
 )
+from asr_gateway.capabilities import default_capabilities
 from asr_logging import register_secret
 from asr_worker_vllm.adapters import VoxtralVllmAdapter
 from asr_worker_vllm.audio import validate_chunk_audio
@@ -239,9 +242,7 @@ def create_worker_app(
             raise _unauthorized_error()
 
     @app.exception_handler(WorkerError)
-    async def worker_error_handler(
-        request: Request, exc: WorkerError
-    ) -> JSONResponse:
+    async def worker_error_handler(request: Request, exc: WorkerError) -> JSONResponse:
         request.state.error_code = exc.code
         request.state.error_type = exc.error_type
         return _error_response(exc)
@@ -281,13 +282,13 @@ def create_worker_app(
         return _error_response(error)
 
     @app.middleware("http")
-    async def request_logging_middleware(
-        request: Request, call_next: Any
-    ) -> Any:
+    async def request_logging_middleware(request: Request, call_next: Any) -> Any:
         started = time.perf_counter()
         request.state.request_id = resolve_request_id(
             request.headers.get("x-request-id")
         )
+        if request.headers.get(CAPABILITY_PROBE_HEADER) == CAPABILITY_PROBE_VALUE:
+            return await call_next(request)
         request_context: dict[str, Any] = {
             "component": COMPONENT,
             "worker_id": config.worker_id,
@@ -339,7 +340,9 @@ def create_worker_app(
         )
         logger.log(
             log_level,
-            "worker request completed" if status_code < 400 else "worker request failed",
+            "worker request completed"
+            if status_code < 400
+            else "worker request failed",
             extra=extra,
         )
         return response
@@ -369,6 +372,8 @@ def create_worker_app(
             adapters=[config.adapter],
             supports_segments=True,
             supports_language=True,
+            capabilities=default_capabilities(),
+            languages=[],
         )
 
     @app.post(
@@ -391,9 +396,7 @@ def create_worker_app(
             requested_path = Path(body.model.path)
             path_matches = requested_path == config.model_path
             if not path_matches:
-                path_matches = (
-                    requested_path.resolve(strict=False) == snapshot.path
-                )
+                path_matches = requested_path.resolve(strict=False) == snapshot.path
         except OSError:
             path_matches = False
         if not path_matches:

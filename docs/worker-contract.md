@@ -54,9 +54,32 @@ Advertises the worker runtime and adapter abilities:
   "version": "0.1.0",
   "adapters": ["fake"],
   "supports_segments": true,
-  "supports_language": true
+  "supports_language": true,
+  "capabilities": {
+    "segments": true,
+    "word_timestamps": false,
+    "diarization": false,
+    "translation": false,
+    "speech_translation_targets": [],
+    "language_detection": false,
+    "prompt_support": false,
+    "streaming": false,
+    "alignment": false,
+    "refinement": false,
+    "vocal_isolation": false,
+    "dictation_readiness": false
+  },
+  "languages": []
 }
 ```
+
+The legacy `supports_segments` and `supports_language` fields are retained
+alongside the expanded `capabilities` map. Manifest declarations and live
+worker reports are intersected by the gateway; an unreachable worker falls back
+to the manifest declaration. `translation = true` requires at least one
+`speech_translation_targets` entry, and `speech_translation_targets` requires
+`translation = true`. `word_timestamps` and `diarization` require
+`segments = true`.
 
 ## `POST /transcribe`
 
@@ -140,7 +163,7 @@ fake worker transcribed chunk-000 from 0.00s to 1.00s
 Test-only control endpoints (also token-protected) inject delays, failures, and empty
 transcripts:
 
-- `POST /_control` with `{"delay_seconds": 0.2, "fail_next": 1, "failure_status": 503, "failure_message": "...", "empty_text": false, "empty_text_indices": [1]}`
+- `POST /_control` with `{"delay_seconds": 0.2, "fail_next": 1, "failure_status": 503, "failure_message": "...", "empty_text": false, "empty_text_indices": [1], "capabilities": {...}, "languages": ["en", "fr"]}`
 - `DELETE /_control` resets the state.
 - `GET /_control` reads the current state.
 - `GET /_control/last-request` returns the last transcription request.

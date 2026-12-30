@@ -6,9 +6,9 @@ import re
 import uuid
 
 MAX_REQUEST_ID_LENGTH = 128
-REQUEST_ID_PATTERN = re.compile(
-    rf"^[A-Za-z0-9._:-]{{1,{MAX_REQUEST_ID_LENGTH}}}$"
-)
+CAPABILITY_PROBE_HEADER = "X-ASR-Capability-Probe"
+CAPABILITY_PROBE_VALUE = "1"
+REQUEST_ID_PATTERN = re.compile(rf"^[A-Za-z0-9._:-]{{1,{MAX_REQUEST_ID_LENGTH}}}$")
 
 
 def validate_request_id(value: object) -> str | None:

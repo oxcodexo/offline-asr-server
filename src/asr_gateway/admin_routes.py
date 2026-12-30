@@ -14,12 +14,14 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from asr_gateway.api_catalog import build_api_catalog
 from asr_gateway.auth import require_admin_key
+from asr_gateway.capabilities import tasks_for_capabilities
 from asr_gateway.catalog import CatalogError, parse_import_toml
 from asr_gateway.errors import ApiError
 from asr_gateway.job_store import TERMINAL_STATUSES, JobStatus, JobStore
 from asr_gateway.keys import DEFAULT_ROTATION_GRACE_SECONDS, KeyError_
 from asr_gateway.request_context import (
     get_audit_service,
+    get_capability_resolver,
     get_catalog_service,
     get_job_manager,
     get_job_store,
@@ -82,7 +84,9 @@ def _catalog_api_error(exc: CatalogError) -> ApiError:
     return ApiError(
         exc.status_code,
         exc.message,
-        error_type="server_error" if exc.status_code >= 500 else "invalid_request_error",
+        error_type="server_error"
+        if exc.status_code >= 500
+        else "invalid_request_error",
         code=exc.code,
         headers=headers,
     )
@@ -108,7 +112,9 @@ async def _json_body(request: Request, *, allow_empty: bool = True) -> dict[str,
             422, "The request body must be valid JSON.", code="invalid_request"
         ) from None
     if not isinstance(payload, dict):
-        raise ApiError(422, "The JSON request body must be an object.", code="invalid_request")
+        raise ApiError(
+            422, "The JSON request body must be an object.", code="invalid_request"
+        )
     return payload
 
 
@@ -176,7 +182,9 @@ async def _read_import_manifest(request: Request) -> tuple[str, bool]:
         raw = await request.body()
         if len(raw) > MAX_IMPORT_BYTES:
             raise ApiError(
-                413, "The uploaded model manifest is too large.", code="payload_too_large"
+                413,
+                "The uploaded model manifest is too large.",
+                code="payload_too_large",
             )
         return raw.decode("utf-8", errors="replace"), False
     payload = await _json_body(request, allow_empty=False)
@@ -222,7 +230,13 @@ async def _overview_payload(request: Request) -> dict[str, Any]:
     store = get_job_store(request)
     catalog_overview = service.overview()
     clock = float(getattr(request.app.state, "clock", time.time)())
-    key_counts = {"total": 0, "active": 0, "rotation_grace": 0, "expired": 0, "revoked": 0}
+    key_counts = {
+        "total": 0,
+        "active": 0,
+        "rotation_grace": 0,
+        "expired": 0,
+        "revoked": 0,
+    }
     for record in key_service.list():
         key_counts["total"] += 1
         status = record.status(clock)
@@ -271,7 +285,10 @@ async def _overview_payload(request: Request) -> dict[str, Any]:
             },
         },
         "runtime": entries,
-        "supervisor": {"available": supervisor_error is None, "error": supervisor_error},
+        "supervisor": {
+            "available": supervisor_error is None,
+            "error": supervisor_error,
+        },
         "legacy_notice": audit_service.legacy_notice(),
     }
     return payload
@@ -283,7 +300,10 @@ async def _cancel_admin_job(request: Request, job_id: str) -> dict[str, Any]:
     settings = get_settings(request)
     if store.get_job(job_id) is None:
         raise ApiError(
-            404, "The requested job does not exist.", code="job_not_found", param="job_id"
+            404,
+            "The requested job does not exist.",
+            code="job_not_found",
+            param="job_id",
         )
     outcome = store.cancel_job(
         job_id,
@@ -292,7 +312,10 @@ async def _cancel_admin_job(request: Request, job_id: str) -> dict[str, Any]:
     )
     if outcome is None:
         raise ApiError(
-            404, "The requested job does not exist.", code="job_not_found", param="job_id"
+            404,
+            "The requested job does not exist.",
+            code="job_not_found",
+            param="job_id",
         )
     if outcome.action == "queued_cancelled":
         manager.on_job_cancelled(job_id, queued=True)
@@ -307,8 +330,7 @@ async def _cancel_admin_job(request: Request, job_id: str) -> dict[str, Any]:
                     job_id,
                     JobStatus.CANCELLED,
                     now=manager.now(),
-                    expires_at=manager.now()
-                    + settings.gateway.jobs.retention_seconds,
+                    expires_at=manager.now() + settings.gateway.jobs.retention_seconds,
                 )
         manager.discard_job_directory(job_id)
     final = store.get_job(job_id)
@@ -375,10 +397,13 @@ async def _model_states(request: Request) -> tuple[list[dict[str, Any]], str | N
         "sync_timeouts_total": 0,
         "queue_rejections_total": 0,
     }
+    enabled_models = registry.enabled_models
+    resolved = await get_capability_resolver(request).resolve_many(enabled_models)
     entries: list[dict[str, Any]] = []
-    for model in registry.enabled_models:
+    for model in enabled_models:
         status = statuses.get(model.id)
         snapshot = snapshots.get(model.id, default_snapshot)
+        effective = resolved[model.id]
         state = (
             status.state
             if status is not None
@@ -394,12 +419,17 @@ async def _model_states(request: Request) -> tuple[list[dict[str, Any]], str | N
             "runtime": status.runtime if status is not None else None,
             "state": state,
             "preload": model.preload,
-            "gpu_ids": list(status.gpu_ids) if status is not None else list(model.gpu_ids),
+            "gpu_ids": list(status.gpu_ids)
+            if status is not None
+            else list(model.gpu_ids),
             "container_id": status.container_id if status is not None else None,
             "address": status.address if status is not None else None,
             "active_leases": status.active_leases if status is not None else 0,
             "last_error": status.last_error if status is not None else None,
             "worker_available": status is not None,
+            "languages": list(effective.languages),
+            "capabilities": dict(effective.capabilities),
+            "tasks": tasks_for_capabilities(effective.capabilities),
         }
         entry.update(_queue_fields(snapshot))
         entries.append(entry)
@@ -471,8 +501,7 @@ async def _perform_worker_action(
         except SupervisorUnavailable:
             workers = []
         was_running = any(
-            item.model_id == model.id and item.state == "running"
-            for item in workers
+            item.model_id == model.id and item.state == "running" for item in workers
         )
     action_started = time.perf_counter()
     try:
@@ -844,7 +873,9 @@ def register_admin_routes(app: Any) -> None:
         cancelled = 0
         if cancel_jobs:
             try:
-                cancelled = await get_catalog_service(request).cancel_jobs_for_key(key_id)
+                cancelled = await get_catalog_service(request).cancel_jobs_for_key(
+                    key_id
+                )
             except Exception:
                 logger.exception(
                     "admin.keys.cancel_jobs_failed", extra={"key_id": key_id}
@@ -960,11 +991,7 @@ def register_admin_routes(app: Any) -> None:
                 model_filter = resolved.id if resolved is not None else stripped
             else:
                 model_filter = ""
-        if (
-            owner is not None
-            and api_key_label is not None
-            and owner != api_key_label
-        ):
+        if owner is not None and api_key_label is not None and owner != api_key_label:
             raise ApiError(
                 422,
                 "owner and api_key_label must match when both are supplied.",
@@ -1246,9 +1273,7 @@ def register_admin_routes(app: Any) -> None:
                 if resolved is not None:
                     model_filter = resolved.id
                 entries = [
-                    entry
-                    for entry in entries
-                    if entry.get("model_id") == model_filter
+                    entry for entry in entries if entry.get("model_id") == model_filter
                 ]
         total = len(entries)
         selected = entries[:limit]

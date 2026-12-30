@@ -146,6 +146,7 @@ BUNDLE_LIBRARY_FILES: tuple[str, ...] = (
     "lib/asr_deploy/smoke.py",
     "lib/asr_deploy/stack.py",
     "lib/asr_gateway/__init__.py",
+    "lib/asr_gateway/capabilities.py",
     "lib/asr_gateway/languages.py",
     "lib/asr_gateway/manifest.py",
     "lib/asr_gateway/toml_io.py",
@@ -246,7 +247,13 @@ def _source_library_files(repo_root: Path) -> list[tuple[Path, str]]:
     for path in sorted(deploy_dir.glob("*.py")):
         mapping.append((path, f"lib/asr_deploy/{path.name}"))
     gateway_dir = repo_root / "src" / "asr_gateway"
-    for name in ("__init__.py", "languages.py", "manifest.py", "toml_io.py"):
+    for name in (
+        "__init__.py",
+        "capabilities.py",
+        "languages.py",
+        "manifest.py",
+        "toml_io.py",
+    ):
         mapping.append((gateway_dir / name, f"lib/asr_gateway/{name}"))
     return mapping
 
@@ -273,7 +280,9 @@ def validate_source_tree(repo_root: Path) -> None:
     missing: list[str] = []
     for source, destination in required_source_files(repo_root):
         if not source.is_file():
-            missing.append(f"{source.relative_to(repo_root)} (for bundle {destination})")
+            missing.append(
+                f"{source.relative_to(repo_root)} (for bundle {destination})"
+            )
     for spec in IMAGES:
         lockfile = repo_root / "docker" / "lockfiles" / f"{spec.key}.txt"
         if not lockfile.is_file():
@@ -341,9 +350,13 @@ def _check_compose_file(path: Path) -> None:
         if tag not in text:
             raise BundleError(f"bundle compose.yaml is missing image {tag}")
     if "127.0.0.1:9090:9090" not in text or "8080:8080" not in text:
-        raise BundleError("bundle compose.yaml is missing expected gateway port mappings")
+        raise BundleError(
+            "bundle compose.yaml is missing expected gateway port mappings"
+        )
     if "pull_policy: never" not in text:
-        raise BundleError("bundle compose.yaml must set pull_policy: never for offline use")
+        raise BundleError(
+            "bundle compose.yaml must set pull_policy: never for offline use"
+        )
 
 
 # -- image build and export ------------------------------------------------
@@ -500,11 +513,7 @@ def _write_manifest_and_checksums(
             "bytes": path.stat().st_size,
         }
         files_meta.append(entry)
-        matching = [
-            spec
-            for spec in IMAGES
-            if f"images/{spec.archive_name}" == rel
-        ]
+        matching = [spec for spec in IMAGES if f"images/{spec.archive_name}" == rel]
         if matching:
             spec = matching[0]
             images_meta.append(
@@ -540,7 +549,9 @@ def _write_manifest_and_checksums(
 
     all_files = _iter_files(output_dir)
     lines: list[str] = []
-    for path in sorted(all_files, key=lambda item: item.relative_to(output_dir).as_posix()):
+    for path in sorted(
+        all_files, key=lambda item: item.relative_to(output_dir).as_posix()
+    ):
         rel = path.relative_to(output_dir).as_posix()
         lines.append(f"{sha256_file(path)}  {rel}")
     (output_dir / CHECKSUM_MANIFEST_NAME).write_text(
@@ -588,7 +599,9 @@ def assemble_bundle(
     validate_source_tree(repo_root)
     if output_dir.exists():
         if not output_dir.is_dir():
-            raise BundleError(f"output path exists and is not a directory: {output_dir}")
+            raise BundleError(
+                f"output path exists and is not a directory: {output_dir}"
+            )
         if any(output_dir.iterdir()):
             if not force:
                 raise BundleError(
@@ -709,8 +722,7 @@ def verify_bundle(
             continue
         if rel in operator_configs:
             errors.append(
-                f"operator configuration {rel} must not be listed in "
-                f"{CHECKSUM_MANIFEST_NAME}"
+                f"operator configuration {rel} must not be listed in {CHECKSUM_MANIFEST_NAME}"
             )
             continue
         if rel in listed:
@@ -762,7 +774,9 @@ def verify_bundle(
                 errors.append(f"bundle image tag mismatch for {key}: {image_value}")
             expected_rel = f"images/{spec_match.archive_name}"
             if archive_rel != expected_rel:
-                errors.append(f"bundle image archive path mismatch for {key}: {archive_rel}")
+                errors.append(
+                    f"bundle image archive path mismatch for {key}: {archive_rel}"
+                )
             path = rel_files.get(archive_rel)
             if path is None:
                 errors.append(f"bundle image archive is missing: {archive_rel}")
@@ -809,7 +823,8 @@ def verify_bundle(
         missing_from_manifest = sorted(expected_files - manifest_paths)
         if missing_from_manifest:
             errors.append(
-                "files missing from bundle manifest: " + ", ".join(missing_from_manifest)
+                "files missing from bundle manifest: "
+                + ", ".join(missing_from_manifest)
             )
 
     compose_path = bundle_dir / "compose.yaml"
@@ -864,8 +879,7 @@ def create_bundle_archive(
             add_members(archive)
     if printer is not None:
         printer(
-            f"Bundle archive created: {archive_path} "
-            f"({format_bytes(archive_path.stat().st_size)})"
+            f"Bundle archive created: {archive_path} ({format_bytes(archive_path.stat().st_size)})"
         )
 
 
@@ -1010,7 +1024,9 @@ def build_offline_bundle_main(
             create_bundle_archive(result.output_dir, archive, printer=printer)
             verify_bundle_archive(archive)
         printer(f"Offline bundle assembled at {result.output_dir}")
-        printer(f"Images: {len(IMAGES)} ({format_bytes(result.image_bytes)} compressed)")
+        printer(
+            f"Images: {len(IMAGES)} ({format_bytes(result.image_bytes)} compressed)"
+        )
         printer(f"Checksums: {result.output_dir / CHECKSUM_MANIFEST_NAME}")
         if archive is not None:
             printer(f"Archive: {archive} ({format_bytes(archive.stat().st_size)})")

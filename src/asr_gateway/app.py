@@ -29,6 +29,8 @@ from asr_gateway.admin_ui import (
 )
 from asr_gateway.audit import AuditService
 from asr_gateway.auth import require_api_key
+from asr_gateway.capabilities import tasks_for_capabilities
+from asr_gateway.capability_state import CapabilityResolver
 from asr_gateway.catalog import CatalogService, load_initial_manifest
 from asr_gateway.chunking import build_chunks
 from asr_gateway.config import (
@@ -38,6 +40,7 @@ from asr_gateway.config import (
     register_secrets_values,
 )
 from asr_gateway.control_store import CONTROL_DATABASE_NAME, ControlStore
+from asr_gateway.discovery import build_discovery
 from asr_gateway.errors import ApiError, install_exception_handlers
 from asr_gateway.formats import Segment, render_srt, render_vtt
 from asr_gateway.ingest import prepare_audio, safe_suffix, save_upload
@@ -52,6 +55,7 @@ from asr_gateway.observability import RecentErrorStore
 from asr_gateway.rate_limit import RateLimiter
 from asr_gateway.request_context import (
     get_audit_service,
+    get_capability_resolver,
     get_job_manager,
     get_metrics,
     get_registry,
@@ -195,6 +199,10 @@ def create_app_from_settings(
         app.state.worker_router = SupervisorWorkerRouter(supervisor_client)
     else:
         app.state.worker_router = StaticWorkerRouter()
+    app.state.capability_resolver = CapabilityResolver(
+        worker_client=app.state.worker_client,
+        worker_router=app.state.worker_router,
+    )
     app.state.vad_detector = (
         vad_detector
         if vad_detector is not None
@@ -303,22 +311,44 @@ def create_app_from_settings(
         request: Request,
         principal: Annotated[ApiPrincipal, Depends(require_api_key)],
     ) -> dict[str, object]:
-        return {
-            "object": "list",
-            "data": [
+        models = [
+            model
+            for model in get_registry(request).enabled_models
+            if principal.allows_model(model.id, model.aliases)
+        ]
+        resolved = await get_capability_resolver(request).resolve_many(models)
+        data: list[dict[str, object]] = []
+        for model in models:
+            effective = resolved[model.id]
+            data.append(
                 {
                     "id": model.id,
                     "object": "model",
                     "created": request.app.state.created_at,
                     "owned_by": "asr-gateway",
                     "aliases": list(model.aliases),
-                    "languages": list(model.languages),
-                    "capabilities": dict(model.capabilities),
+                    "languages": list(effective.languages),
+                    "capabilities": dict(effective.capabilities),
+                    "tasks": tasks_for_capabilities(effective.capabilities),
                 }
-                for model in get_registry(request).enabled_models
-                if principal.allows_model(model.id, model.aliases)
-            ],
-        }
+            )
+        return {"object": "list", "data": data}
+
+    @v1.get("/capabilities")
+    async def capabilities(
+        request: Request,
+        principal: Annotated[ApiPrincipal, Depends(require_api_key)],
+    ) -> dict[str, object]:
+        models = [
+            model
+            for model in get_registry(request).enabled_models
+            if principal.allows_model(model.id, model.aliases)
+        ]
+        return await build_discovery(request, models=models)
+
+    @app.get("/.well-known/asr-capabilities")
+    async def well_known_capabilities(request: Request) -> dict[str, object]:
+        return await build_discovery(request)
 
     @v1.post("/audio/transcriptions")
     async def transcribe(
@@ -336,6 +366,14 @@ def create_app_from_settings(
         diarize: Annotated[bool, Form()] = False,
         task: Annotated[str, Form()] = "transcribe",
         translation: Annotated[bool, Form()] = False,
+        prompt: Annotated[str | None, Form()] = None,
+        stream: Annotated[bool, Form()] = False,
+        target_language: Annotated[str | None, Form()] = None,
+        alignment: Annotated[bool, Form()] = False,
+        refinement: Annotated[bool, Form()] = False,
+        vocal_isolation: Annotated[bool, Form()] = False,
+        dictation: Annotated[bool, Form()] = False,
+        language_detection: Annotated[bool, Form()] = False,
         adapter_options: Annotated[str | None, Form()] = None,
     ) -> Response:
         settings = get_settings(request)
@@ -353,7 +391,13 @@ def create_app_from_settings(
                 param="response_format",
             )
 
-        language_hint = validate_language_hint(resolved_model, language)
+        effective = await get_capability_resolver(request).resolve(resolved_model)
+        language_hint = validate_language_hint(
+            resolved_model,
+            language,
+            languages=effective.languages,
+            languages_restricted=effective.languages_restricted,
+        )
         requested_granularities = [
             *(timestamp_granularities or []),
             *(timestamp_granularities_bracketed or []),
@@ -365,6 +409,17 @@ def create_app_from_settings(
             diarize=diarize,
             task=task,
             translation=translation,
+            prompt=prompt,
+            stream=stream,
+            target_language=target_language,
+            alignment=alignment,
+            refinement=refinement,
+            vocal_isolation=vocal_isolation,
+            dictation=dictation,
+            language_detection=language_detection,
+            language=language_hint,
+            capabilities=effective.capabilities,
+            languages=effective.languages,
         )
         adapter_options_value = parse_adapter_options(adapter_options)
 

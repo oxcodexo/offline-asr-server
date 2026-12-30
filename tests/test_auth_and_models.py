@@ -121,6 +121,14 @@ def test_models_expose_aliases_languages_and_capabilities(
         "word_timestamps": False,
         "diarization": False,
         "translation": False,
+        "speech_translation_targets": [],
+        "language_detection": False,
+        "prompt_support": False,
+        "streaming": False,
+        "alignment": False,
+        "refinement": False,
+        "vocal_isolation": False,
+        "dictation_readiness": False,
     }
 
 
@@ -164,9 +172,7 @@ def test_alias_routes_to_the_canonical_model_id(
 
 
 def test_request_id_is_generated_and_correlated(client: TestClient) -> None:
-    generated = client.get(
-        "/v1/models", headers={"Authorization": f"Bearer {API_KEY}"}
-    )
+    generated = client.get("/v1/models", headers={"Authorization": f"Bearer {API_KEY}"})
     supplied = client.get(
         "/v1/models",
         headers={
@@ -230,10 +236,7 @@ def test_disabled_model_returns_model_not_found(
 ) -> None:
     files = write_gateway_files(tmp_path, worker_url=worker_url)
     files.manifest.write_text(
-        "[[models]]\n"
-        'id = "fake-echo"\n'
-        "enabled = false\n"
-        'adapter = "fake"\n',
+        '[[models]]\nid = "fake-echo"\nenabled = false\nadapter = "fake"\n',
         encoding="utf-8",
     )
     app = create_app(files.config, files.secrets)
@@ -395,9 +398,7 @@ def test_rate_limit_returns_429_with_retry_after(
     assert "sk-limited-key" not in second.text
 
 
-def test_rate_limit_is_enforced_per_api_key(
-    tmp_path: Path, worker_url: str
-) -> None:
+def test_rate_limit_is_enforced_per_api_key(tmp_path: Path, worker_url: str) -> None:
     files = write_gateway_files(tmp_path, worker_url=worker_url)
     write_secrets_file(
         files.secrets,

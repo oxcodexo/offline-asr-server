@@ -26,6 +26,7 @@ from asr_gateway.ingest import (
 from asr_gateway.job_manager import job_work_directory
 from asr_gateway.job_store import JobRecord, JobStatus, JobStore
 from asr_gateway.request_context import (
+    get_capability_resolver,
     get_job_manager,
     get_job_store,
     get_registry,
@@ -67,6 +68,82 @@ class ParsedSubmission:
     filename: str | None = None
     base64_data: str | None = None
     url: str | None = None
+    prompt: str | None = None
+    stream: bool = False
+    timestamp_granularities: tuple[str, ...] = ()
+    diarization: bool = False
+    diarize: bool = False
+    task: str = "transcribe"
+    translation: bool = False
+    target_language: str | None = None
+    alignment: bool = False
+    refinement: bool = False
+    vocal_isolation: bool = False
+    dictation: bool = False
+    language_detection: bool = False
+
+
+def _parse_bool_option(value: object, *, name: str) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"", "false", "0", "no", "off"}:
+            return False
+        if lowered in {"true", "1", "yes", "on"}:
+            return True
+    raise ApiError(
+        422,
+        f"{name} must be a boolean.",
+        code="invalid_request",
+        param=name,
+    )
+
+
+def _parse_optional_string_option(mapping: Any, name: str) -> str | None:
+    value = mapping.get(name)
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    raise ApiError(
+        422,
+        f"{name} must be a string.",
+        code="invalid_request",
+        param=name,
+    )
+
+
+def _parse_timestamp_granularities(mapping: Any) -> tuple[str, ...]:
+    values: list[str] = []
+    for key in ("timestamp_granularities", "timestamp_granularities[]"):
+        if key not in mapping:
+            continue
+        raw = mapping.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            values.append(raw)
+        elif isinstance(raw, (list, tuple)):
+            for item in raw:
+                if not isinstance(item, str):
+                    raise ApiError(
+                        422,
+                        "timestamp_granularities must contain strings.",
+                        code="unsupported_capability",
+                        param="timestamp_granularities[]",
+                    )
+                values.append(item)
+        else:
+            raise ApiError(
+                422,
+                "timestamp_granularities must be a string or list of strings.",
+                code="unsupported_capability",
+                param="timestamp_granularities[]",
+            )
+    return tuple(values)
 
 
 def serialize_job(job: JobRecord) -> dict[str, Any]:
@@ -147,14 +224,35 @@ def register_job_routes(v1: APIRouter) -> None:
             )
             request.state.model_id = resolved_model.id
             ensure_model_allowed(principal, resolved_model)
-            language_hint = validate_language_hint(resolved_model, submission.language)
+            effective = await get_capability_resolver(request).resolve(resolved_model)
+            language_hint = validate_language_hint(
+                resolved_model,
+                submission.language,
+                languages=effective.languages,
+                languages_restricted=effective.languages_restricted,
+            )
             validate_requested_capabilities(
                 resolved_model,
-                timestamp_granularities=["segment"],
-                diarization=False,
-                diarize=False,
-                task="transcribe",
-                translation=False,
+                timestamp_granularities=(
+                    list(submission.timestamp_granularities)
+                    if submission.timestamp_granularities
+                    else ["segment"]
+                ),
+                diarization=submission.diarization,
+                diarize=submission.diarize,
+                task=submission.task,
+                translation=submission.translation,
+                prompt=submission.prompt,
+                stream=submission.stream,
+                target_language=submission.target_language,
+                alignment=submission.alignment,
+                refinement=submission.refinement,
+                vocal_isolation=submission.vocal_isolation,
+                dictation=submission.dictation,
+                language_detection=submission.language_detection,
+                language=language_hint,
+                capabilities=effective.capabilities,
+                languages=effective.languages,
             )
             if resolved_model.path is None:
                 raise ApiError(
@@ -168,8 +266,7 @@ def register_job_routes(v1: APIRouter) -> None:
             if queue_scheduler is None or not queue_scheduler.reserve_async_job(job_id):
                 raise ApiError(
                     503,
-                    f"The async job queue for model {resolved_model.id!r} is full. "
-                    "Retry later.",
+                    f"The async job queue for model {resolved_model.id!r} is full. Retry later.",
                     error_type="server_error",
                     code="queue_full",
                     headers={"Retry-After": "5"},
@@ -179,9 +276,7 @@ def register_job_routes(v1: APIRouter) -> None:
             manager.protect_pending_job(job_id)
             reserved = True
             work_directory.mkdir(parents=True, exist_ok=False)
-            upload_path = work_directory / (
-                f"upload{safe_suffix(submission.filename)}"
-            )
+            upload_path = work_directory / (f"upload{safe_suffix(submission.filename)}")
             if submission.kind == "file":
                 if upload_file is None:
                     raise ApiError(
@@ -382,10 +477,7 @@ def register_job_routes(v1: APIRouter) -> None:
 
 async def _parse_submission(request: Request) -> ParsedSubmission:
     content_type = (
-        (request.headers.get("content-type") or "")
-        .split(";", 1)[0]
-        .strip()
-        .lower()
+        (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
     )
     if content_type == "application/json":
         return await _parse_json_submission(request)
@@ -442,6 +534,23 @@ async def _parse_form_submission(request: Request) -> ParsedSubmission:
             audio_param="file",
             upload=upload,
             filename=upload.filename,
+            prompt=_parse_optional_string_option(form, "prompt"),
+            stream=_parse_bool_option(form.get("stream"), name="stream"),
+            timestamp_granularities=_parse_timestamp_granularities(form),
+            diarization=_parse_bool_option(form.get("diarization"), name="diarization"),
+            diarize=_parse_bool_option(form.get("diarize"), name="diarize"),
+            task=_parse_optional_string_option(form, "task") or "transcribe",
+            translation=_parse_bool_option(form.get("translation"), name="translation"),
+            target_language=_parse_optional_string_option(form, "target_language"),
+            alignment=_parse_bool_option(form.get("alignment"), name="alignment"),
+            refinement=_parse_bool_option(form.get("refinement"), name="refinement"),
+            vocal_isolation=_parse_bool_option(
+                form.get("vocal_isolation"), name="vocal_isolation"
+            ),
+            dictation=_parse_bool_option(form.get("dictation"), name="dictation"),
+            language_detection=_parse_bool_option(
+                form.get("language_detection"), name="language_detection"
+            ),
         )
     except BaseException:
         await upload.close()
@@ -473,13 +582,32 @@ async def _parse_json_submission(request: Request) -> ParsedSubmission:
         filename=audio.filename,
         base64_data=audio.base64_data,
         url=audio.url,
+        prompt=_parse_optional_string_option(payload, "prompt"),
+        stream=_parse_bool_option(payload.get("stream"), name="stream"),
+        timestamp_granularities=_parse_timestamp_granularities(payload),
+        diarization=_parse_bool_option(payload.get("diarization"), name="diarization"),
+        diarize=_parse_bool_option(payload.get("diarize"), name="diarize"),
+        task=_parse_optional_string_option(payload, "task") or "transcribe",
+        translation=_parse_bool_option(payload.get("translation"), name="translation"),
+        target_language=_parse_optional_string_option(payload, "target_language"),
+        alignment=_parse_bool_option(payload.get("alignment"), name="alignment"),
+        refinement=_parse_bool_option(payload.get("refinement"), name="refinement"),
+        vocal_isolation=_parse_bool_option(
+            payload.get("vocal_isolation"), name="vocal_isolation"
+        ),
+        dictation=_parse_bool_option(payload.get("dictation"), name="dictation"),
+        language_detection=_parse_bool_option(
+            payload.get("language_detection"), name="language_detection"
+        ),
     )
 
 
 def _extract_json_audio(payload: dict[str, Any]) -> ExtractedAudio:
     base64_candidates: list[tuple[str, object]] = []
     url_candidates: list[tuple[str, object]] = []
-    filename = payload.get("filename") if isinstance(payload.get("filename"), str) else None
+    filename = (
+        payload.get("filename") if isinstance(payload.get("filename"), str) else None
+    )
 
     for key in ("audio_base64", "base64", "audio_data"):
         if key in payload and payload[key] is not None:

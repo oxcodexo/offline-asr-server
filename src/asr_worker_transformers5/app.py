@@ -23,11 +23,14 @@ from asr_contracts import (
     WorkerTranscribeResponse,
 )
 from asr_contracts.http import (
+    CAPABILITY_PROBE_HEADER,
+    CAPABILITY_PROBE_VALUE,
     http_error_code,
     parse_bearer_token,
     resolve_request_id,
     validate_request_id,
 )
+from asr_gateway.capabilities import default_capabilities
 from asr_logging import register_secret
 from asr_worker_transformers5.adapters import create_adapter
 from asr_worker_transformers5.audio import decode_chunk_wav
@@ -72,9 +75,7 @@ def _unexpected_error() -> RuntimeFailureError:
     return RuntimeFailureError("The worker runtime failed unexpectedly.")
 
 
-def _validate_chunks(
-    chunks: list[WorkerChunk], *, chunk_max_seconds: float
-) -> None:
+def _validate_chunks(chunks: list[WorkerChunk], *, chunk_max_seconds: float) -> None:
     seen: set[str] = set()
     previous_end = 0.0
     for chunk in chunks:
@@ -85,8 +86,7 @@ def _validate_chunks(
             raise InvalidRequestError(f"chunk end must be after start: {chunk.id}")
         if chunk.end - chunk.start > chunk_max_seconds + 0.001:
             raise InvalidRequestError(
-                f"chunk {chunk.id} exceeds the configured "
-                f"{chunk_max_seconds:g}s chunk cap"
+                f"chunk {chunk.id} exceeds the configured {chunk_max_seconds:g}s chunk cap"
             )
         if chunk.start < previous_end - 0.001:
             raise InvalidRequestError("chunks must be ordered and non-overlapping")
@@ -192,9 +192,7 @@ def create_worker_app(
             raise _unauthorized_error()
 
     @app.exception_handler(WorkerError)
-    async def worker_error_handler(
-        request: Request, exc: WorkerError
-    ) -> JSONResponse:
+    async def worker_error_handler(request: Request, exc: WorkerError) -> JSONResponse:
         request.state.error_code = exc.code
         request.state.error_type = exc.error_type
         return _error_response(exc)
@@ -237,13 +235,13 @@ def create_worker_app(
         return _error_response(error)
 
     @app.middleware("http")
-    async def request_logging_middleware(
-        request: Request, call_next: Any
-    ) -> Any:
+    async def request_logging_middleware(request: Request, call_next: Any) -> Any:
         started = time.perf_counter()
         request.state.request_id = resolve_request_id(
             request.headers.get("x-request-id")
         )
+        if request.headers.get(CAPABILITY_PROBE_HEADER) == CAPABILITY_PROBE_VALUE:
+            return await call_next(request)
         request_context: dict[str, Any] = {
             "component": COMPONENT,
             "worker_id": config.worker_id,
@@ -297,7 +295,9 @@ def create_worker_app(
         )
         logger.log(
             log_level,
-            "worker request completed" if status_code < 400 else "worker request failed",
+            "worker request completed"
+            if status_code < 400
+            else "worker request failed",
             extra=extra,
         )
         return response
@@ -322,6 +322,8 @@ def create_worker_app(
             adapters=[config.adapter],
             supports_segments=True,
             supports_language=True,
+            capabilities=default_capabilities(),
+            languages=[],
         )
 
     @app.post(
@@ -344,9 +346,7 @@ def create_worker_app(
             requested_path = Path(body.model.path)
             path_matches = requested_path == config.model_path
             if not path_matches:
-                path_matches = (
-                    requested_path.resolve(strict=False) == snapshot.path
-                )
+                path_matches = requested_path.resolve(strict=False) == snapshot.path
         except OSError:
             path_matches = False
         if not path_matches:
@@ -356,9 +356,7 @@ def create_worker_app(
 
         adapter_options = parse_adapter_options(body.options.adapter_options)
         adapter.validate_language_hint(body.options.language)
-        _validate_chunks(
-            body.chunks, chunk_max_seconds=config.chunk_max_seconds
-        )
+        _validate_chunks(body.chunks, chunk_max_seconds=config.chunk_max_seconds)
         decoded_chunks = [decode_chunk_wav(chunk) for chunk in body.chunks]
 
         async with app.state.transcribe_lock:

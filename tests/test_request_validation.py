@@ -25,7 +25,7 @@ def write_model_manifest(
     *,
     worker_url: str,
     languages: list[str] | None = None,
-    capabilities: dict[str, bool] | None = None,
+    capabilities: dict[str, Any] | None = None,
 ) -> None:
     language_list = ["en"] if languages is None else languages
     capability_map = {"segments": True} if capabilities is None else capabilities
@@ -41,7 +41,9 @@ def write_model_manifest(
         f"languages = {json.dumps(language_list)}\n"
         "capabilities = { "
         + ", ".join(
-            f"{name} = {str(value).lower()}" for name, value in capability_map.items()
+            f"{name} = "
+            + (str(value).lower() if isinstance(value, bool) else json.dumps(value))
+            for name, value in capability_map.items()
         )
         + " }\n",
         encoding="utf-8",
@@ -53,7 +55,7 @@ def make_client(
     worker_url: str,
     *,
     languages: list[str] | None = None,
-    capabilities: dict[str, bool] | None = None,
+    capabilities: dict[str, Any] | None = None,
 ) -> tuple[TestClient, GatewayFiles]:
     files = write_gateway_files(tmp_path, worker_url=worker_url)
     write_model_manifest(

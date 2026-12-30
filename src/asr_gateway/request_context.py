@@ -8,6 +8,7 @@ from fastapi import Request
 
 from asr_gateway.admin_sessions import AdminSessionManager
 from asr_gateway.audit import AuditService
+from asr_gateway.capability_state import CapabilityResolver
 from asr_gateway.catalog import CatalogService
 from asr_gateway.config import Settings
 from asr_gateway.control_store import ControlStore
@@ -23,6 +24,10 @@ from asr_gateway.scheduler import SchedulerRegistry
 from asr_gateway.vad import VoiceActivityDetector
 from asr_gateway.worker_client import WorkerClient
 from asr_gateway.worker_router import WorkerRouter
+
+
+def get_capability_resolver(request: Request) -> CapabilityResolver:
+    return cast(CapabilityResolver, request.app.state.capability_resolver)
 
 
 def get_worker_router(request: Request) -> WorkerRouter:
