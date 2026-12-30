@@ -42,7 +42,13 @@ from asr_gateway.config import (
 from asr_gateway.control_store import CONTROL_DATABASE_NAME, ControlStore
 from asr_gateway.discovery import build_discovery
 from asr_gateway.errors import ApiError, install_exception_handlers
-from asr_gateway.formats import Segment, render_srt, render_vtt
+from asr_gateway.formats import (
+    SEGMENT_RESPONSE_FORMATS,
+    Segment,
+    render_srt,
+    render_vtt,
+    segment_payload,
+)
 from asr_gateway.ingest import prepare_audio, safe_suffix, save_upload
 from asr_gateway.job_manager import JobManager
 from asr_gateway.job_routes import register_job_routes
@@ -91,19 +97,18 @@ from asr_gateway.vad import SileroVoiceActivityDetector, VoiceActivityDetector
 from asr_gateway.validation import (
     ensure_model_allowed,
     parse_adapter_options,
+    parse_temperature,
     resolve_model_reference,
+    unsupported_streaming_error,
     validate_language_hint,
     validate_requested_capabilities,
+    validate_response_format,
 )
 from asr_gateway.worker_call import WorkerCall
 from asr_gateway.worker_client import WorkerClient, WorkerError
 from asr_gateway.worker_router import StaticWorkerRouter, SupervisorWorkerRouter
 
 logger = logging.getLogger("asr_gateway.http")
-
-SUPPORTED_RESPONSE_FORMATS = {"json", "text", "verbose_json", "srt", "vtt"}
-SEGMENT_RESPONSE_FORMATS = {"verbose_json", "srt", "vtt"}
-
 
 class _TrackedWorkerOperation:
     """Scheduler operation wrapper that marks a sync request running."""
@@ -358,6 +363,7 @@ def create_app_from_settings(
         model: Annotated[str, Form()],
         principal: Annotated[ApiPrincipal, Depends(require_api_key)],
         language: Annotated[str | None, Form()] = None,
+        temperature: Annotated[str | None, Form()] = None,
         response_format: Annotated[str, Form()] = "json",
         timestamp_granularities: Annotated[list[str] | None, Form()] = None,
         timestamp_granularities_bracketed: Annotated[
@@ -382,15 +388,10 @@ def create_app_from_settings(
         request.state.model_id = resolved_model.id
         ensure_model_allowed(principal, resolved_model)
 
-        requested_format = response_format.strip().lower()
-        if requested_format not in SUPPORTED_RESPONSE_FORMATS:
-            raise ApiError(
-                422,
-                f"Unsupported response_format {response_format!r}. "
-                "Supported formats: json, text, verbose_json, srt, vtt.",
-                code="unsupported_response_format",
-                param="response_format",
-            )
+        requested_format = validate_response_format(response_format)
+        temperature_value = parse_temperature(temperature)
+        if stream:
+            raise unsupported_streaming_error()
 
         effective = await get_capability_resolver(request).resolve(resolved_model)
         language_hint = validate_language_hint(
@@ -558,6 +559,12 @@ def create_app_from_settings(
                         ],
                         options=WorkerTranscribeOptions(
                             language=language_hint,
+                            prompt=(
+                                prompt
+                                if prompt is not None and prompt.strip()
+                                else None
+                            ),
+                            temperature=temperature_value,
                             adapter_options=adapter_options_value,
                         ),
                     )
@@ -717,12 +724,12 @@ def create_app_from_settings(
                             "duration": duration_seconds,
                             "text": text,
                             "segments": [
-                                {
-                                    "start": segment.start,
-                                    "end": segment.end,
-                                    "text": segment.text,
-                                }
-                                for segment in segments
+                                segment_payload(
+                                    segment,
+                                    index=index,
+                                    temperature=temperature_value,
+                                )
+                                for index, segment in enumerate(segments)
                             ],
                         }
                     )

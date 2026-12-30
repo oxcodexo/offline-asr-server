@@ -366,13 +366,15 @@ def create_worker_app(
         dependencies=[Depends(require_token)],
     )
     async def capabilities() -> WorkerCapabilities:
+        capability_map = default_capabilities()
+        capability_map["prompt_support"] = True
         return WorkerCapabilities(
             worker=WORKER_NAME,
             version=WORKER_VERSION,
             adapters=[config.adapter],
             supports_segments=True,
             supports_language=True,
-            capabilities=default_capabilities(),
+            capabilities=capability_map,
             languages=[],
         )
 
@@ -404,7 +406,12 @@ def create_worker_app(
                 "model.path does not match the model loaded by this worker."
             )
 
-        adapter_options = parse_adapter_options(body.options.adapter_options)
+        request_options = dict(body.options.adapter_options)
+        if body.options.prompt is not None:
+            request_options["prompt"] = body.options.prompt
+        if body.options.temperature is not None:
+            request_options["temperature"] = body.options.temperature
+        adapter_options = parse_adapter_options(request_options)
         adapter.validate_language_hint(body.options.language)
         _validate_chunks(body.chunks)
         audio_chunks = [validate_chunk_audio(chunk) for chunk in body.chunks]

@@ -26,7 +26,7 @@ from asr_gateway.audio import AudioProbeError, probe_duration
 from asr_gateway.chunking import build_chunks
 from asr_gateway.config import Settings
 from asr_gateway.errors import ApiError
-from asr_gateway.formats import Segment
+from asr_gateway.formats import Segment, render_srt, render_vtt, segment_payload
 from asr_gateway.ingest import prepare_job_audio
 from asr_gateway.job_store import (
     TERMINAL_STATUSES,
@@ -757,6 +757,12 @@ class JobManager:
                 ],
                 options=WorkerTranscribeOptions(
                     language=job.language,
+                    prompt=(
+                        job.prompt
+                        if job.prompt is not None and job.prompt.strip()
+                        else None
+                    ),
+                    temperature=job.temperature,
                     adapter_options=job.adapter_options,
                 ),
             )
@@ -890,17 +896,29 @@ class JobManager:
             (chunk.language for chunk in chunks if chunk.language is not None),
             None,
         ) or job.language
+        text = " ".join(segment.text for segment in segments)
         result: dict[str, Any] = {
-            "text": " ".join(segment.text for segment in segments),
+            "task": job.task,
             "language": language,
+            "duration": duration_seconds,
             "duration_seconds": duration_seconds,
+            "text": text,
             "segments": [
-                {"start": segment.start, "end": segment.end, "text": segment.text}
-                for segment in segments
+                segment_payload(
+                    segment,
+                    index=index,
+                    temperature=job.temperature,
+                )
+                for index, segment in enumerate(segments)
             ],
             "model": model.id,
             "chunk_count": len(chunks),
+            "response_format": job.response_format,
         }
+        if job.response_format == "srt":
+            result["srt"] = render_srt(segments)
+        elif job.response_format == "vtt":
+            result["vtt"] = render_vtt(segments)
         now = self._now()
         finished = await self._finish_job(
             job.id,

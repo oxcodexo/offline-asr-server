@@ -575,12 +575,15 @@ def test_job_with_no_speech_chunks_succeeds_with_empty_result(
         job_id = response.json()["id"]
         detail = wait_for_status(client, auth_headers, job_id, "succeeded")
         assert detail["result"] == {
+            "task": "transcribe",
             "text": "",
             "language": "en",
+            "duration": pytest.approx(1.0, abs=0.05),
             "duration_seconds": pytest.approx(1.0, abs=0.05),
             "segments": [],
             "model": "fake-echo",
             "chunk_count": 0,
+            "response_format": "json",
         }
         assert detail["progress"] == {"completed_chunks": 0, "total_chunks": 0}
         assert detail["completed_chunks"] == 0
@@ -1851,7 +1854,7 @@ def test_job_store_migrations_state_machine_ownership_recovery_and_expiration(
     tmp_path: Path,
 ) -> None:
     store = JobStore(tmp_path / "jobs.sqlite3")
-    assert store.schema_version() == 3
+    assert store.schema_version() == 4
     upload = tmp_path / "upload.wav"
     upload.write_bytes(b"data")
 
@@ -1968,7 +1971,7 @@ def test_job_store_migrations_state_machine_ownership_recovery_and_expiration(
     store.close()
 
     reopened = JobStore(tmp_path / "jobs.sqlite3")
-    assert reopened.schema_version() == 3
+    assert reopened.schema_version() == 4
     persisted = reopened.get_job("job-c")
     assert persisted is not None
     assert persisted.status is JobStatus.QUEUED
@@ -1983,7 +1986,7 @@ def test_job_store_health_reports_lost_database_after_file_removal(
     store = JobStore(path)
     assert store.health() is True
     assert not path.exists()
-    assert store.schema_version() == 3
+    assert store.schema_version() == 4
     assert store.health() is True
     assert path.is_file()
 

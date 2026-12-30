@@ -155,7 +155,22 @@ def test_all_five_formats_from_multi_chunk_results(
     for segment, (start, end), expected_text in zip(
         segments, expected_offsets, MULTI_CHUNK_TEXTS, strict=True
     ):
-        assert set(segment) == {"start", "end", "text"}
+        assert {
+            "id",
+            "seek",
+            "start",
+            "end",
+            "text",
+            "tokens",
+            "temperature",
+            "avg_logprob",
+            "compression_ratio",
+            "no_speech_prob",
+        } <= set(segment)
+        assert segment["id"] == segments.index(segment)
+        assert isinstance(segment["seek"], int)
+        assert segment["tokens"] == []
+        assert segment["temperature"] == 0.0
         assert segment["start"] == pytest.approx(start, abs=1e-3)
         assert segment["end"] == pytest.approx(end, abs=1e-3)
         assert segment["text"] == expected_text

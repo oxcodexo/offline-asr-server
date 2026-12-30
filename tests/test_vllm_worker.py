@@ -282,7 +282,7 @@ def test_health_and_capabilities_require_internal_token(tmp_path: Path) -> None:
             "translation": False,
             "speech_translation_targets": [],
             "language_detection": False,
-            "prompt_support": False,
+            "prompt_support": True,
             "streaming": False,
             "alignment": False,
             "refinement": False,
@@ -385,6 +385,53 @@ def test_transcribe_integrates_with_loopback_vllm_and_normalizes_chunks(
         assert call.max_completion_tokens == "64"
         assert call.content_type == "audio/wav"
         assert call.audio_bytes == chunk_path.read_bytes()
+
+
+def test_top_level_prompt_and_temperature_forward_to_vllm_adapter_options(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+    runtime = RecordingRuntime()
+    app = create_worker_app(config, runtime=runtime)
+    audio = write_chunk_wav(tmp_path / "chunk.wav", 1.0)
+    payload = transcribe_payload(
+        config,
+        [chunk_entry("chunk-000", audio, 0.0, 1.0)],
+        language="French",
+        adapter_options={"prompt": "old hint", "temperature": 0.9},
+    )
+    payload["options"]["prompt"] = "new hint"
+    payload["options"]["temperature"] = 0.4
+
+    with TestClient(app) as client:
+        response = client.post("/transcribe", json=payload, headers=HEADERS)
+
+    assert response.status_code == 200, response.text
+    assert len(runtime.calls) == 1
+    options = runtime.calls[0].options
+    assert options.prompt == "new hint"
+    assert options.temperature == 0.4
+
+
+def test_top_level_temperature_outside_contract_range_is_rejected(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+    runtime = RecordingRuntime()
+    app = create_worker_app(config, runtime=runtime)
+    audio = write_chunk_wav(tmp_path / "chunk.wav", 1.0)
+    payload = transcribe_payload(
+        config,
+        [chunk_entry("chunk-000", audio, 0.0, 1.0)],
+    )
+    payload["options"]["temperature"] = 1.5
+
+    with TestClient(app) as client:
+        response = client.post("/transcribe", json=payload, headers=HEADERS)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_request"
+    assert runtime.calls == []
 
 
 def test_transcribe_rejects_model_mismatches_and_accepts_equivalent_path(
