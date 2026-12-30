@@ -91,6 +91,9 @@ max_buffered_bytes = 33554432
 
 [manifest]
 path = "models.toml"
+# Canonical read-only model directory scanned at startup and on admin rescan.
+# Supported snapshot folders are validated offline and auto-registered.
+models_dir = "/models"
 
 # Optional admin UI/session controls. The admin UI at /admin and /v1/admin API
 # are enabled only when config/secrets.toml contains an [admin] table; the

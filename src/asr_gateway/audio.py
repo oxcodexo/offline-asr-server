@@ -19,6 +19,10 @@ class AudioProbeError(Exception):
     """The uploaded file is not decodable audio or has no usable duration."""
 
 
+class NoAudioTrackError(AudioProbeError):
+    """The uploaded media container has no audio stream."""
+
+
 class AudioNormalizeError(Exception):
     """ffmpeg could not normalize the uploaded audio."""
 
@@ -57,7 +61,7 @@ def probe_duration(
 
     streams = payload.get("streams")
     if not isinstance(streams, list) or not streams:
-        raise AudioProbeError("the file has no audio stream")
+        raise NoAudioTrackError("the file has no audio stream")
 
     duration = _parse_duration(payload.get("format", {}).get("duration"))
     if duration is None:

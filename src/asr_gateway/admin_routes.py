@@ -601,16 +601,42 @@ def register_admin_routes(app: Any) -> None:
     @admin.get("/models/catalog/{model_id}")
     async def get_catalog_model(model_id: str, request: Request) -> dict[str, Any]:
         service = get_catalog_service(request)
-        resolved = _resolve_catalog_model_id(request, model_id)
-        record = service.get_model_record(resolved)
-        if record is None:
-            raise ApiError(
-                404,
-                f"The model {model_id!r} does not exist in the catalog.",
-                code="model_not_found",
-                param="model_id",
+        stored = next(
+            (
+                model
+                for model in service.store.list_models()
+                if model.id == model_id
+                or model_id in (model.definition.get("aliases") or [])
+            ),
+            None,
+        )
+        if stored is not None:
+            return service.model_view(stored)
+        invalid = service.invalid_discovery_entry(model_id)
+        if invalid is not None:
+            return invalid
+        raise ApiError(
+            404,
+            f"The model {model_id!r} does not exist in the catalog.",
+            code="model_not_found",
+            param="model_id",
+        )
+
+    @admin.get("/models/discovery")
+    async def get_model_discovery(request: Request) -> dict[str, Any]:
+        return get_catalog_service(request).discovery_state()
+
+    @admin.post("/models/rescan")
+    async def rescan_models(request: Request) -> dict[str, Any]:
+        try:
+            return await get_catalog_service(request).rescan_models(
+                actor_label=_admin_actor(request),
+                session_id=_admin_session(request),
+                reason="rescan",
+                audit=True,
             )
-        return service.model_view(record)
+        except CatalogError as exc:
+            raise _catalog_api_error(exc) from None
 
     async def _preview_import(request: Request) -> dict[str, Any]:
         raw_toml, apply_toggles = await _read_import_manifest(request)
@@ -717,6 +743,27 @@ def register_admin_routes(app: Any) -> None:
     @admin.post("/models/{model_id}/force-stop")
     async def force_stop_model(model_id: str, request: Request) -> dict[str, Any]:
         return await _disable_model_action(request, model_id, force=True)
+
+    @admin.delete("/models/{model_id}")
+    async def delete_model(model_id: str, request: Request) -> dict[str, Any]:
+        service = get_catalog_service(request)
+        resolved = model_id.strip()
+        for model in service.store.list_models():
+            if model.id == resolved:
+                break
+            aliases = model.definition.get("aliases") or []
+            if resolved in aliases:
+                resolved = model.id
+                break
+        request.state.model_id = resolved
+        try:
+            return await service.remove_model(
+                resolved,
+                actor_label=_admin_actor(request),
+                session_id=_admin_session(request),
+            )
+        except CatalogError as exc:
+            raise _catalog_api_error(exc) from None
 
     # -- API keys ---------------------------------------------------------
 

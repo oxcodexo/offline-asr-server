@@ -106,6 +106,8 @@ Request:
   ],
   "options": {
     "language": "en",
+    "prompt": "optional domain vocabulary hint",
+    "temperature": 0.0,
     "adapter_options": {}
   }
 }
@@ -122,6 +124,8 @@ Fields:
 | `chunks[].path` | Path to a normalized 16 kHz mono WAV chunk on the shared state volume; it contains the audio slice for the chunk's span. |
 | `chunks[].start` / `end` | Chunk offsets in seconds within the source audio. |
 | `options.language` | Optional language hint. |
+| `options.prompt` | Optional prompt hint. Sent only when the gateway's effective model capability reports `prompt_support = true`; the gateway rejects unsupported prompt hints before starting a worker. |
+| `options.temperature` | Optional decoding temperature, validated by the gateway to the bounded range `0..1`. |
 | `options.adapter_options` | Namespaced adapter-specific options, passed through unchanged. |
 
 Response:
@@ -140,6 +144,17 @@ Response:
   ]
 }
 ```
+
+Capability rules:
+
+- A model supports prompt hints only when both its manifest and the live worker
+  report advertise `prompt_support = true`. The gateway rejects `prompt` with a
+  typed `422 unsupported_capability` error before cold start when support is not
+  advertised; workers that do not advertise `prompt_support` may ignore a prompt
+  field in direct internal calls.
+- `options.temperature` is validated by the gateway as a finite number between
+  `0` and `1`. Workers apply it when their adapter supports decoding controls
+  (for example `asr_worker_vllm`) and may ignore it otherwise.
 
 Rules:
 

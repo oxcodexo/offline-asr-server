@@ -116,7 +116,7 @@ idle_ttl_seconds = 900
 chunk_max_seconds = 30
 worker_concurrency = 1
 languages = ["en", "es", "fr", "pt", "hi", "de", "nl", "it"]
-capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false }
+capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false, prompt_support = true }
 adapter_options = {}
 
 [[models]]
@@ -132,7 +132,7 @@ idle_ttl_seconds = 900
 chunk_max_seconds = 30
 worker_concurrency = 1
 languages = ["en", "es", "fr", "pt", "hi", "de", "nl", "it"]
-capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false }
+capabilities = { segments = true, word_timestamps = false, diarization = false, translation = false, prompt_support = true }
 adapter_options = {}
 
 # --- worker-transformers5: Voxtral Realtime 4B offline batch ---

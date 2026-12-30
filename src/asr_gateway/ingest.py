@@ -15,6 +15,7 @@ from fastapi import UploadFile
 from asr_gateway.audio import (
     AudioNormalizeError,
     AudioProbeError,
+    NoAudioTrackError,
     normalize_to_wav_16k_mono,
     probe_duration,
 )
@@ -66,6 +67,8 @@ async def prepare_audio(
     try:
         try:
             upload_duration = await asyncio.to_thread(probe_duration, upload_path)
+        except NoAudioTrackError:
+            raise no_audio_track_error() from None
         except AudioProbeError:
             raise unsupported_audio_error() from None
         _reject_over_sync_cap(upload_duration, sync_max_duration_seconds)
@@ -109,6 +112,8 @@ async def validate_job_audio_duration(
                 probe_duration, upload_path, should_cancel=should_cancel
             ),
         )
+    except NoAudioTrackError:
+        raise no_audio_track_error(param=param) from None
     except AudioProbeError:
         raise unsupported_audio_error(param=param) from None
     raise_if_cancelled(should_cancel)
@@ -251,6 +256,15 @@ def unsupported_audio_error(*, param: str = "file") -> ApiError:
         415,
         "Unsupported or undecodable audio file.",
         code="unsupported_audio_format",
+        param=param,
+    )
+
+
+def no_audio_track_error(*, param: str = "file") -> ApiError:
+    return ApiError(
+        422,
+        "The uploaded file contains no audio stream.",
+        code="no_audio_track",
         param=param,
     )
 

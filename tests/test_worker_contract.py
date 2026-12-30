@@ -8,6 +8,7 @@ import httpx
 from tests.support import (
     control_fake_worker,
     fake_worker_headers,
+    fake_worker_last_request,
     write_wav,
 )
 
@@ -58,6 +59,54 @@ def test_transcribe_requires_the_internal_token(worker_url: str, tmp_path: Path)
     )
 
     assert response.status_code == 401
+
+
+def test_transcribe_accepts_prompt_and_temperature_options(
+    worker_url: str, tmp_path: Path
+) -> None:
+    audio = write_wav(
+        tmp_path / "clip.wav", seconds=0.5, sample_rate=16_000, channels=1
+    )
+    payload = transcribe_payload(audio)
+    payload["options"] = {
+        "language": "en",
+        "prompt": "domain terms",
+        "temperature": 0.25,
+        "adapter_options": {},
+    }
+
+    response = httpx.post(
+        f"{worker_url}/transcribe",
+        json=payload,
+        headers=fake_worker_headers(),
+        timeout=5.0,
+    )
+
+    assert response.status_code == 200, response.text
+    last_request = fake_worker_last_request(worker_url)
+    assert last_request is not None
+    assert last_request["options"]["prompt"] == "domain terms"
+    assert last_request["options"]["temperature"] == 0.25
+
+
+def test_transcribe_rejects_temperature_outside_the_contract_range(
+    worker_url: str, tmp_path: Path
+) -> None:
+    audio = write_wav(
+        tmp_path / "clip.wav", seconds=0.5, sample_rate=16_000, channels=1
+    )
+    payload = transcribe_payload(audio)
+    payload["options"] = {"language": "en", "temperature": 1.5}
+
+    response = httpx.post(
+        f"{worker_url}/transcribe",
+        json=payload,
+        headers=fake_worker_headers(),
+        timeout=5.0,
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_request"
 
 
 def test_transcribe_returns_deterministic_chunk_text(

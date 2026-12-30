@@ -38,9 +38,12 @@ from asr_gateway.url_fetch import fetch_allowed_url
 from asr_gateway.validation import (
     ensure_model_allowed,
     parse_adapter_options_value,
+    parse_temperature,
     resolve_model_reference,
+    unsupported_streaming_error,
     validate_language_hint,
     validate_requested_capabilities,
+    validate_response_format,
 )
 
 logger = logging.getLogger("asr_gateway.jobs.http")
@@ -81,6 +84,8 @@ class ParsedSubmission:
     vocal_isolation: bool = False
     dictation: bool = False
     language_detection: bool = False
+    temperature: float | None = None
+    response_format: str = "json"
 
 
 def _parse_bool_option(value: object, *, name: str) -> bool:
@@ -156,6 +161,10 @@ def serialize_job(job: JobRecord) -> dict[str, Any]:
         "status": job.status.value,
         "model": job.model,
         "language": job.language,
+        "task": job.task,
+        "prompt": job.prompt,
+        "temperature": job.temperature,
+        "response_format": job.response_format,
         "adapter_options": job.adapter_options,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
@@ -224,6 +233,8 @@ def register_job_routes(v1: APIRouter) -> None:
             )
             request.state.model_id = resolved_model.id
             ensure_model_allowed(principal, resolved_model)
+            if submission.stream:
+                raise unsupported_streaming_error()
             effective = await get_capability_resolver(request).resolve(resolved_model)
             language_hint = validate_language_hint(
                 resolved_model,
@@ -331,6 +342,14 @@ def register_job_routes(v1: APIRouter) -> None:
                 created_at=manager.now(),
                 upload_path=str(upload_path),
                 request_id=request.state.request_id,
+                prompt=(
+                    submission.prompt
+                    if submission.prompt is not None and submission.prompt.strip()
+                    else None
+                ),
+                temperature=submission.temperature,
+                response_format=submission.response_format,
+                task=submission.task.strip().lower() or "transcribe",
             )
             created = True
             manager.notify()
@@ -530,6 +549,10 @@ async def _parse_form_submission(request: Request) -> ParsedSubmission:
             model_reference=_parse_model_reference(form.get("model")),
             language=_parse_language_value(form.get("language")),
             adapter_options_raw=form.get("adapter_options"),
+            temperature=parse_temperature(form.get("temperature")),
+            response_format=validate_response_format(
+                _parse_optional_string_option(form, "response_format")
+            ),
             kind="file",
             audio_param="file",
             upload=upload,
@@ -577,6 +600,10 @@ async def _parse_json_submission(request: Request) -> ParsedSubmission:
         model_reference=_parse_model_reference(payload.get("model")),
         language=_parse_language_value(payload.get("language")),
         adapter_options_raw=payload.get("adapter_options"),
+        temperature=parse_temperature(payload.get("temperature")),
+        response_format=validate_response_format(
+            _parse_optional_string_option(payload, "response_format")
+        ),
         kind=audio.kind,
         audio_param=audio.param,
         filename=audio.filename,

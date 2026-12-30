@@ -449,11 +449,40 @@ def register_admin_ui(app: Any) -> None:
                 "active": "models",
                 "models": service.all_model_views(),
                 "runtime_by_model": runtime_by_model,
+                "discovery": service.discovery_state(),
                 "generation": service.store.catalog_generation(),
             },
         )
 
     ui.add_api_route("/models", models_page, methods=["GET"])
+
+    @ui.post("/models/rescan")
+    async def rescan_models_ui(request: Request) -> Response:
+        session = _require_ui_session(request)
+        if isinstance(session, Response):
+            return session
+        form = await request.form()
+        _require_csrf(session, form)
+        try:
+            result = await get_catalog_service(request).rescan_models(
+                actor_label=session.label,
+                session_id=session.session_id,
+                reason="rescan",
+                audit=True,
+            )
+        except CatalogError as exc:
+            _flash(session, exc.message, level="error")
+            return _redirect("/admin/models")
+        changes = result.get("changes", {})
+        _flash(
+            session,
+            "Rescanned models directory: "
+            f"{len(changes.get('added', []))} added, "
+            f"{len(changes.get('updated', []))} updated, "
+            f"{len(changes.get('removed', []))} removed.",
+            level="success",
+        )
+        return _redirect("/admin/models")
 
     @ui.post("/models/import/preview")
     async def import_preview(request: Request) -> Response:
@@ -578,6 +607,36 @@ def register_admin_ui(app: Any) -> None:
     @ui.post("/models/{model_id}/force-stop")
     async def force_stop_model_ui(model_id: str, request: Request) -> Response:
         return await model_action(request, model_id, action="force_stop")
+
+    @ui.post("/models/{model_id}/remove")
+    async def remove_model_ui(model_id: str, request: Request) -> Response:
+        session = _require_ui_session(request)
+        if isinstance(session, Response):
+            return session
+        form = await request.form()
+        _require_csrf(session, form)
+        service = get_catalog_service(request)
+        resolved = model_id
+        for model in service.store.list_models():
+            if model.id == model_id:
+                resolved = model.id
+                break
+            aliases = model.definition.get("aliases") or []
+            if model_id in aliases:
+                resolved = model.id
+                break
+        request.state.model_id = resolved
+        try:
+            await service.remove_model(
+                resolved,
+                actor_label=session.label,
+                session_id=session.session_id,
+            )
+        except CatalogError as exc:
+            _flash(session, exc.message, level="error")
+            return _redirect("/admin/models")
+        _flash(session, f"Removed model {resolved} from the catalogue.", level="success")
+        return _redirect("/admin/models")
 
     # -- API keys ---------------------------------------------------------
 

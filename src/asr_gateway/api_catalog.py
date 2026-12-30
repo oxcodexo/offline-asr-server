@@ -55,7 +55,10 @@ def build_api_catalog(
                 "model list. An empty allowlist exposes no models."
             ),
             curl=f'curl -sS -H "Authorization: Bearer {asr}" "$BASE_URL/v1/models"',
-            notes=["Disabled models are never listed.", "Aliases are included."],
+            notes=[
+                "Disabled models are never listed.",
+                "Each entry includes aliases, canonical languages, tasks, and live capabilities.",
+            ],
         ),
         _endpoint(
             "GET",
@@ -98,13 +101,17 @@ def build_api_catalog(
                     "file": "audio file (required)",
                     "model": "model ID or alias (required)",
                     "language": "optional language hint",
-                    "prompt": "optional prompt hint (capability-gated)",
+                    "prompt": "optional prompt hint (requires prompt_support capability)",
+                    "temperature": "optional finite number in 0..1",
                     "response_format": "json | text | verbose_json | srt | vtt",
                     "timestamp_granularities[]": "segment | word",
                     "diarization": "boolean (capability-gated)",
                     "task": "transcribe | translate",
                     "target_language": "translation target language",
-                    "stream": "boolean (rejected when streaming is unavailable)",
+                    "stream": (
+                        "boolean (HTTP batch route rejects true with "
+                        "unsupported_streaming pointing to the WebSocket endpoint)"
+                    ),
                     "alignment": "boolean (capability-gated)",
                     "refinement": "boolean (capability-gated)",
                     "vocal_isolation": "boolean (capability-gated)",
@@ -121,6 +128,15 @@ def build_api_catalog(
             notes=[
                 "Limits: max_upload_bytes, sync_max_duration_seconds, sync_max_wait_seconds.",
                 "Per-key rate limit defaults to 60 requests/minute.",
+                (
+                    "verbose_json includes task, language, duration, text, and "
+                    "segments with standard metadata; SRT/VTT are rendered "
+                    "server-side."
+                ),
+                (
+                    "HTTP stream=true returns 422 unsupported_streaming pointing to "
+                    "the WebSocket streaming endpoint /v1/audio/stream."
+                ),
             ],
         ),
         _endpoint(
@@ -214,6 +230,24 @@ def build_api_catalog(
                     "file": "audio file (multipart)",
                     "audio_base64": "base64 audio (JSON)",
                     "audio_url": "allowlisted URL (JSON)",
+                    "language": "optional language hint",
+                    "prompt": "optional prompt hint (requires prompt_support capability)",
+                    "temperature": "optional finite number in 0..1",
+                    "response_format": "json | text | verbose_json | srt | vtt",
+                    "timestamp_granularities[]": "segment | word",
+                    "diarization": "boolean (capability-gated)",
+                    "task": "transcribe | translate",
+                    "target_language": "translation target language",
+                    "stream": (
+                        "boolean (HTTP batch route rejects true with "
+                        "unsupported_streaming pointing to the WebSocket endpoint)"
+                    ),
+                    "alignment": "boolean (capability-gated)",
+                    "refinement": "boolean (capability-gated)",
+                    "vocal_isolation": "boolean (capability-gated)",
+                    "dictation": "boolean (capability-gated)",
+                    "language_detection": "boolean (capability-gated)",
+                    "adapter_options": "JSON object string",
                 },
             },
             curl=(
@@ -221,7 +255,18 @@ def build_api_catalog(
                 '-F "model=fihria-asr-1.7b" -F "file=@sample.wav" '
                 '"$BASE_URL/v1/jobs"'
             ),
-            notes=["Returns 202 with a job object."],
+            notes=[
+                "Returns 202 with a job object.",
+                (
+                    "Accepts the same option set as synchronous transcription; "
+                    "results include task, language, duration, text, and segments "
+                    "with standard metadata."
+                ),
+                (
+                    "HTTP stream=true returns 422 unsupported_streaming pointing to "
+                    "the WebSocket streaming endpoint /v1/audio/stream."
+                ),
+            ],
         ),
         _endpoint(
             "GET",
@@ -313,6 +358,48 @@ def build_api_catalog(
                 "All definitions in control.sqlite3, including disabled and not-in-TOML entries."
             ),
             curl=f'curl -sS -H "Authorization: Bearer {admin}" "$BASE_URL/v1/admin/models/catalog"',
+        ),
+        _endpoint(
+            "GET",
+            "/v1/admin/models/discovery",
+            "Model directory discovery state",
+            auth=admin_auth,
+            description=(
+                "Canonical models directory scan, detected snapshots, validation "
+                "errors, and summary counts."
+            ),
+            curl=(
+                f'curl -sS -H "Authorization: Bearer {admin}" '
+                '"$BASE_URL/v1/admin/models/discovery"'
+            ),
+        ),
+        _endpoint(
+            "POST",
+            "/v1/admin/models/rescan",
+            "Re-scan the canonical models directory",
+            auth=admin_auth,
+            description=(
+                "Validates snapshots, auto-registers/enables new valid models, "
+                "updates existing entries, and reports added/updated/removed IDs."
+            ),
+            curl=(
+                f'curl -sS -X POST -H "Authorization: Bearer {admin}" '
+                '"$BASE_URL/v1/admin/models/rescan"'
+            ),
+        ),
+        _endpoint(
+            "DELETE",
+            "/v1/admin/models/{model_id}",
+            "Remove a model or invalid snapshot from the catalogue",
+            auth=admin_auth,
+            description=(
+                "Drains and removes a stored model from the catalogue and supervisor, "
+                "or tombstones an invalid snapshot so re-scans do not resurrect it."
+            ),
+            curl=(
+                f'curl -sS -X DELETE -H "Authorization: Bearer {admin}" '
+                '"$BASE_URL/v1/admin/models/fihria-asr-1.7b"'
+            ),
         ),
         _endpoint(
             "POST",
