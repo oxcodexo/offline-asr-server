@@ -41,6 +41,7 @@ from asr_gateway.job_store import (
 from asr_gateway.manifest import ModelEntry, ModelRegistry
 from asr_gateway.metrics import Metrics
 from asr_gateway.observability import RecentErrorStore
+from asr_gateway.request_store import RequestStore
 from asr_gateway.scheduler import (
     ModelScheduler,
     SchedulerCancelled,
@@ -142,6 +143,7 @@ class JobManager:
         schedulers: SchedulerRegistry,
         metrics: Metrics | None = None,
         recent_errors: RecentErrorStore | None = None,
+        request_store: RequestStore | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -153,6 +155,7 @@ class JobManager:
         self._schedulers = schedulers
         self._metrics = metrics
         self._recent_errors = recent_errors
+        self._request_store = request_store
         self._jobs_root = settings.state_directory / "jobs"
         self._requests_root = settings.state_directory / "requests"
         self._wake = asyncio.Event()
@@ -306,6 +309,8 @@ class JobManager:
             )
             for job_id in expired:
                 self.discard_job_directory(job_id)
+        if self._request_store is not None:
+            self._request_store.delete_expired(now)
         self._cleanup_orphans()
 
     def _now(self) -> float:

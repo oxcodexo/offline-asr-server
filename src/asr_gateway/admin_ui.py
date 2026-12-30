@@ -46,8 +46,10 @@ from asr_gateway.request_context import (
     get_key_service,
     get_recent_errors,
     get_registry,
+    get_request_store,
     get_settings,
 )
+from asr_gateway.request_store import RequestStatus, serialize_request
 
 _TEMPLATE_DIR = Path(__file__).with_name("templates")
 _STATIC_DIR = Path(__file__).with_name("static")
@@ -912,6 +914,72 @@ def register_admin_ui(app: Any) -> None:
         )
         _flash(session, f"Deleted job {job_id}.", level="success")
         return _redirect("/admin/jobs")
+
+    # -- sync requests ----------------------------------------------------
+
+    @ui.get("/requests")
+    async def requests_page(request: Request) -> Response:
+        session = _require_ui_session(request)
+        if isinstance(session, Response):
+            return session
+        store = get_request_store(request)
+        status_raw = (request.query_params.get("status") or "").strip()
+        model_raw = (request.query_params.get("model") or "").strip()
+        owner_raw = (request.query_params.get("owner") or "").strip()
+        search_raw = (request.query_params.get("search") or "").strip()
+        limit_raw = _parse_int_field(request.query_params.get("limit"), 50)
+        offset_raw = _parse_int_field(request.query_params.get("offset"), 0)
+        limit = limit_raw if isinstance(limit_raw, int) and 1 <= limit_raw <= 100 else 50
+        offset = offset_raw if isinstance(offset_raw, int) and offset_raw >= 0 else 0
+        status_filter: RequestStatus | None = None
+        if status_raw:
+            try:
+                status_filter = RequestStatus(status_raw.lower())
+            except ValueError:
+                _flash(session, f"Invalid request status {status_raw!r}.", level="error")
+                return _redirect("/admin/requests")
+        model_filter: str | None = None
+        if model_raw:
+            resolved = get_registry(request).resolve(model_raw)
+            model_filter = resolved.id if resolved is not None else model_raw
+        records, total = store.list_requests(
+            owner=owner_raw or None,
+            status=status_filter,
+            model=model_filter,
+            search=search_raw or None,
+            limit=limit,
+            offset=offset,
+        )
+        counts = store.count_by_status(owner=owner_raw or None, model=model_filter)
+        filters = {
+            "status": status_raw,
+            "model": model_raw,
+            "owner": owner_raw,
+            "search": search_raw,
+        }
+        base_params = {k: v for k, v in filters.items() if v}
+        base_params["limit"] = str(limit)
+        prev_query = urlencode({**base_params, "offset": str(max(0, offset - limit))})
+        next_query = urlencode({**base_params, "offset": str(offset + limit)})
+        return _render(
+            request,
+            "requests.html",
+            {
+                "active": "requests",
+                "requests": [serialize_request(record, admin=True) for record in records],
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": offset + len(records) < total,
+                "summary": {
+                    "total": sum(counts.values()),
+                    "by_status": counts,
+                },
+                "filters": filters,
+                "prev_query": prev_query,
+                "next_query": next_query,
+            },
+        )
 
     # -- errors -----------------------------------------------------------
 
