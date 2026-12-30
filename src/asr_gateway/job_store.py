@@ -14,14 +14,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 JOBS_DATABASE_NAME = "jobs.sqlite3"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 
 _JOB_COLUMNS = (
     "id, request_id, owner, owner_key_id, model, language, adapter_options, status, "
     "cancel_requested, created_at, updated_at, started_at, finished_at, expires_at, "
     "duration_seconds, upload_path, normalized_path, result_json, error_code, "
-    "error_message"
+    "error_message, prompt, temperature, response_format, task"
 )
 _CHUNK_COLUMNS = (
     "job_id, ordinal, chunk_id, path, start_seconds, end_seconds, text, language, "
@@ -94,6 +94,10 @@ class JobRecord:
     total_chunks: int = 0
     request_id: str | None = None
     owner_key_id: str | None = None
+    prompt: str | None = None
+    temperature: float | None = None
+    response_format: str = "json"
+    task: str = "transcribe"
 
 
 @dataclass(frozen=True)
@@ -193,10 +197,30 @@ _MIGRATION_3 = (
     """,
 )
 
+_MIGRATION_4 = (
+    """
+    ALTER TABLE jobs
+        ADD COLUMN prompt TEXT
+    """,
+    """
+    ALTER TABLE jobs
+        ADD COLUMN temperature REAL
+    """,
+    """
+    ALTER TABLE jobs
+        ADD COLUMN response_format TEXT NOT NULL DEFAULT 'json'
+    """,
+    """
+    ALTER TABLE jobs
+        ADD COLUMN task TEXT NOT NULL DEFAULT 'transcribe'
+    """,
+)
+
 MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (1, _MIGRATION_1),
     (2, _MIGRATION_2),
     (3, _MIGRATION_3),
+    (4, _MIGRATION_4),
 )
 
 
@@ -417,6 +441,14 @@ class JobStore:
             error_message=row["error_message"],
             completed_chunks=int(row["completed_chunks"]),
             total_chunks=int(row["total_chunks"]),
+            prompt=row["prompt"],
+            temperature=(
+                float(row["temperature"])
+                if row["temperature"] is not None
+                else None
+            ),
+            response_format=str(row["response_format"] or "json"),
+            task=str(row["task"] or "transcribe"),
         )
 
     def create_job(
@@ -431,13 +463,17 @@ class JobStore:
         upload_path: str,
         request_id: str | None = None,
         owner_key_id: str | None = None,
+        prompt: str | None = None,
+        temperature: float | None = None,
+        response_format: str = "json",
+        task: str = "transcribe",
     ) -> JobRecord:
         with self._transaction() as connection:
             connection.execute(
                 "INSERT INTO jobs (id, request_id, owner, owner_key_id, model, language, "
                 "adapter_options, status, cancel_requested, created_at, updated_at, "
-                "upload_path) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                "upload_path, prompt, temperature, response_format, task) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     job_id,
                     request_id,
@@ -450,6 +486,10 @@ class JobStore:
                     created_at,
                     created_at,
                     upload_path,
+                    prompt,
+                    temperature,
+                    response_format,
+                    task,
                 ),
             )
         record = self.get_job(job_id)

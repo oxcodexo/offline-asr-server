@@ -465,8 +465,9 @@ def test_sync_and_jobs_share_capability_gate_before_cold_start(
 
             stream = post(stream="true")
             assert stream.status_code == 422
-            assert stream.json()["error"]["code"] == "unsupported_capability"
+            assert stream.json()["error"]["code"] == "unsupported_streaming"
             assert stream.json()["error"]["param"] == "stream"
+            assert "websocket" in stream.json()["error"]["message"].lower()
 
         assert fake_worker_state(worker_url)["request_count"] == 0
         assert fake_worker_state(worker_url)["started_count"] == 0
@@ -508,7 +509,7 @@ def test_pre_cold_start_gate_uses_live_worker_capability_narrowing(
             ),
         )
     assert response.status_code == 422
-    assert response.json()["error"]["code"] == "unsupported_capability"
+    assert response.json()["error"]["code"] == "unsupported_streaming"
     assert unsupported_worker_language.status_code == 422
     assert unsupported_worker_language.json()["error"]["code"] == "unsupported_language"
     assert fake_worker_state(worker_url)["request_count"] == 0

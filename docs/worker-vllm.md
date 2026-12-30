@@ -156,9 +156,13 @@ Supported `options.adapter_options` keys:
 | Option | Type / range | Meaning |
 | --- | --- | --- |
 | `batch_size` | integer `1..128` | Maximum number of concurrent chunk calls for this request. |
-| `temperature` | number `0..2` | Forwarded to vLLM sampling temperature. |
-| `prompt` | string, at most 4096 characters | Forwarded transcription prompt. |
+| `temperature` | number `0..2` | Forwarded to vLLM sampling temperature. A top-level `options.temperature` (`0..1`) overrides this value. |
+| `prompt` | string, at most 4096 characters | Forwarded transcription prompt. A top-level `options.prompt` overrides this value. |
 | `max_completion_tokens` | integer `1..32768` | Forwarded completion token cap. |
+
+The worker advertises `prompt_support = true`. Top-level `options.prompt` and
+`options.temperature` are merged into the per-request vLLM adapter options before
+validation, taking precedence over matching keys in `options.adapter_options`.
 
 Language hints and response language values accept canonical codes or known
 language names (for example `en`, `English`, `fr`, `French`). Voxtral's

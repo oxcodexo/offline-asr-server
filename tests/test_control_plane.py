@@ -321,7 +321,7 @@ def test_job_store_owner_backfill_and_key_scoped_queries(tmp_path: Path) -> None
         upload_path=str(tmp_path / "upload.wav"),
         request_id="req-1",
     )
-    assert store.schema_version() == 3
+    assert store.schema_version() == 4
     assert record.owner_key_id is None
     assert store.get_job_for_key("job-1", owner_key_id="abcdef123456") is None
     assert (
@@ -407,7 +407,7 @@ def test_job_store_adds_owner_key_id_to_existing_schema_v3_database(tmp_path: Pa
     connection.close()
 
     store = JobStore(path)
-    assert store.schema_version() == 3
+    assert store.schema_version() == 4
     record = store.get_job("old-job")
     assert record is not None
     assert record.owner_key_id is None

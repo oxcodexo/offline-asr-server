@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
@@ -12,8 +13,11 @@ from asr_gateway.capabilities import (
 )
 from asr_gateway.config import ApiPrincipal
 from asr_gateway.errors import ApiError
+from asr_gateway.formats import SUPPORTED_RESPONSE_FORMATS
 from asr_gateway.languages import normalize_language_hint
 from asr_gateway.manifest import ModelEntry, ModelRegistry
+
+WEBSOCKET_STREAMING_ENDPOINT = "/v1/audio/stream"
 
 
 def resolve_model_reference(
@@ -133,6 +137,66 @@ def validate_requested_capabilities(
     except CapabilityViolation as exc:
         raise ApiError(422, exc.message, code=exc.code, param=exc.param) from None
 
+
+
+def validate_response_format(raw: str | None) -> str:
+    if raw is None:
+        return "json"
+    requested = raw.strip().lower()
+    if requested not in SUPPORTED_RESPONSE_FORMATS:
+        raise ApiError(
+            422,
+            f"Unsupported response_format {raw!r}. "
+            "Supported formats: json, text, verbose_json, srt, vtt.",
+            code="unsupported_response_format",
+            param="response_format",
+        )
+    return requested
+
+
+def parse_temperature(raw: object) -> float | None:
+    """Validate the OpenAI-compatible temperature option (bounded 0..1)."""
+
+    if raw is None:
+        return None
+    value: float
+    if isinstance(raw, bool):
+        raise _invalid_temperature()
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+    elif isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            raise _invalid_temperature()
+        try:
+            value = float(stripped)
+        except ValueError:
+            raise _invalid_temperature() from None
+    else:
+        raise _invalid_temperature()
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise _invalid_temperature()
+    return value
+
+
+def _invalid_temperature() -> ApiError:
+    return ApiError(
+        422,
+        "temperature must be a finite number between 0 and 1.",
+        code="invalid_temperature",
+        param="temperature",
+    )
+
+
+def unsupported_streaming_error() -> ApiError:
+    return ApiError(
+        422,
+        "Streaming is not supported on the HTTP batch transcription endpoint. "
+        "Use the WebSocket streaming endpoint at "
+        f"{WEBSOCKET_STREAMING_ENDPOINT} instead.",
+        code="unsupported_streaming",
+        param="stream",
+    )
 
 def parse_adapter_options(raw: str | None) -> dict[str, Any]:
     if raw is None or not raw.strip():

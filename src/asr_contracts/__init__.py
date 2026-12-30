@@ -36,6 +36,8 @@ class WorkerTranscribeOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     language: str | None = None
+    prompt: str | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=1.0)
     adapter_options: dict[str, Any] = Field(default_factory=dict)
 
 
