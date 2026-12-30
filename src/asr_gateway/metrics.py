@@ -236,6 +236,12 @@ class Metrics:
             ("model", "outcome"),
             lock=self._lock,
         )
+        self.streaming_sessions_total = _Counter(
+            "asr_streaming_sessions_total",
+            "Total WebSocket streaming sessions by model and terminal outcome.",
+            ("model", "status"),
+            lock=self._lock,
+        )
 
     # -- recording helpers -------------------------------------------------
 
@@ -285,6 +291,9 @@ class Metrics:
             {"model": model, "outcome": outcome}
         )
 
+    def record_streaming_session(self, model: str, status: str) -> None:
+        self.streaming_sessions_total.inc({"model": model, "status": status})
+
     # -- rendering ---------------------------------------------------------
 
     def render(
@@ -307,6 +316,7 @@ class Metrics:
             self.job_failures_total,
             self.sync_requests_total,
             self.sync_request_cancellations_total,
+            self.streaming_sessions_total,
         ):
             lines.extend(family.render_lines())
 

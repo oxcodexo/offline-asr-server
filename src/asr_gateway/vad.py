@@ -17,6 +17,7 @@ from typing import Any, Protocol
 
 import numpy as np
 import onnxruntime as ort
+from numpy.typing import NDArray
 
 from asr_gateway.wav_io import inspect_wav, iter_wav_frames, validate_normalized_wav
 
@@ -57,6 +58,12 @@ class SpeechRegion:
 
 class VoiceActivityDetector(Protocol):
     def detect(self, audio_path: Path) -> list[SpeechRegion]: ...
+
+
+class StreamingVadSession(Protocol):
+    """Stateful per-frame speech probability source for live audio."""
+
+    def probability(self, frame: NDArray[np.float32]) -> float: ...
 
 
 @dataclass(frozen=True)
@@ -104,6 +111,9 @@ class SileroVoiceActivityDetector:
         self._parameters = parameters or VadParameters()
         self._session = _load_session(self._model_path)
 
+    def open_stream(self) -> SileroStreamSession:
+        return SileroStreamSession(self._session)
+
     def detect(self, audio_path: Path) -> list[SpeechRegion]:
         info = inspect_wav(audio_path)
         validate_normalized_wav(info)
@@ -136,6 +146,45 @@ class SileroVoiceActivityDetector:
         except Exception as exc:
             raise VadError(f"VAD inference failed for {audio_path}: {exc}") from exc
         return probabilities
+
+
+class SileroStreamSession:
+    """Per-frame Silero VAD state for one live streaming session."""
+
+    def __init__(self, session: ort.InferenceSession) -> None:
+        self._session = session
+        self._state = np.zeros(STATE_SHAPE, dtype=np.float32)
+        self._context = np.zeros(CONTEXT_SAMPLES, dtype=np.float32)
+        self._sample_rate = np.array(SAMPLE_RATE, dtype=np.int64)
+
+    def probability(self, frame: NDArray[np.float32]) -> float:
+        if frame.ndim != 1 or frame.size == 0:
+            raise VadError("streaming VAD frames must be one-dimensional")
+        if frame.size < FRAME_SAMPLES:
+            padded = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+            padded[: frame.size] = frame
+            frame = padded
+        elif frame.size != FRAME_SAMPLES:
+            raise VadError(
+                f"streaming VAD frames must contain {FRAME_SAMPLES} samples"
+            )
+        normalized = frame.astype(np.float32, copy=False)
+        input_tensor = np.concatenate((self._context, normalized))[None, :]
+        try:
+            outputs: list[Any] = self._session.run(
+                None,
+                {
+                    "input": input_tensor,
+                    "state": self._state,
+                    "sr": self._sample_rate,
+                },
+            )
+        except Exception as exc:
+            raise VadError(f"streaming VAD inference failed: {exc}") from exc
+        output = np.asarray(outputs[0]).reshape(-1)
+        self._state = np.asarray(outputs[1], dtype=np.float32)
+        self._context = input_tensor[0, -CONTEXT_SAMPLES:].copy()
+        return float(output[0])
 
 
 def speech_regions_from_probabilities(

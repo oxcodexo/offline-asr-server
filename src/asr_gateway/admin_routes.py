@@ -41,6 +41,7 @@ from asr_gateway.request_store import (
     RequestStore,
     serialize_request,
 )
+from asr_gateway.streaming import model_streaming_payload, streaming_limits_payload
 from asr_gateway.supervisor_client import SupervisorUnavailable, WorkerStartupFailed
 from asr_gateway.validation import resolve_model_reference
 from asr_logging import redact_text
@@ -399,6 +400,7 @@ async def _model_states(request: Request) -> tuple[list[dict[str, Any]], str | N
     }
     enabled_models = registry.enabled_models
     resolved = await get_capability_resolver(request).resolve_many(enabled_models)
+    streaming_limits = streaming_limits_payload(get_settings(request))
     entries: list[dict[str, Any]] = []
     for model in enabled_models:
         status = statuses.get(model.id)
@@ -430,6 +432,9 @@ async def _model_states(request: Request) -> tuple[list[dict[str, Any]], str | N
             "languages": list(effective.languages),
             "capabilities": dict(effective.capabilities),
             "tasks": tasks_for_capabilities(effective.capabilities),
+            "streaming": model_streaming_payload(
+                effective.capabilities, limits=streaming_limits
+            ),
         }
         entry.update(_queue_fields(snapshot))
         entries.append(entry)

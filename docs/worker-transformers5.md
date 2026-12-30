@@ -4,8 +4,10 @@
 family (`adapter = "voxtral-realtime"`) and supported Hugging Face ASR
 snapshots (`adapter = "hf-generic"`). It serves the internal worker contract
 (`/health`, `/capabilities`, `/transcribe`) in request/response batch mode.
-Streaming audio, WebSockets, and `/v1/realtime` are a later phase and are not
-advertised or implemented by this image.
+Worker-native streaming audio, WebSockets, and `/v1/realtime` are a later phase
+and are not advertised or implemented by this image; the gateway still serves
+gateway-buffered pseudo-streaming via the batch contract described in
+[`docs/streaming.md`](streaming.md).
 
 ## Image
 

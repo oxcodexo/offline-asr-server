@@ -141,6 +141,42 @@ def build_api_catalog(
         ),
         _endpoint(
             "GET",
+            "/v1/audio/stream",
+            "WebSocket streaming transcription",
+            auth="Bearer API key",
+            description=(
+                "Versioned WebSocket endpoint accepting raw 16 kHz mono PCM or "
+                "containerized audio. Gateway VAD commits utterances through the "
+                "normal scheduler and worker contract in pseudo_streaming mode."
+            ),
+            request={
+                "protocol": "websocket",
+                "query": {
+                    "model": "model ID or alias (required)",
+                    "input_format": "pcm_s16le | auto | wav | mp3 | m4a | ogg | opus | webm | flac",
+                    "sample_rate": "16000",
+                    "channels": "1",
+                    "language": "optional language hint",
+                    "adapter_options": "JSON object string",
+                    "api_key": "API key alternative to Authorization header",
+                },
+                "binary": "raw PCM s16le frames or buffered container audio",
+                "control_json": {
+                    "type": "end | pause | resume | cancel"
+                },
+            },
+            notes=[
+                "Events: session.status, partial, final, utterance.summary, and error "
+                "with stable session/event IDs.",
+                "Batch-only models emit pseudo-streaming partials immediately before "
+                "each final.",
+                "Limits cover frame/message size, session duration, concurrency, "
+                "pending utterances, buffered bytes, and slow consumers.",
+                "See docs/streaming.md for protocol, close codes, and error payloads.",
+            ],
+        ),
+        _endpoint(
+            "GET",
             "/v1/requests",
             "List tracked synchronous requests",
             auth="Bearer API key",

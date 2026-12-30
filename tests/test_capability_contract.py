@@ -610,11 +610,23 @@ def test_discovery_endpoints_are_versioned_and_generated_from_live_state(
     assert "/.well-known/asr-capabilities" not in paths
     assert body["input_formats"]
     assert "wav" in body["input_formats"]
-    assert body["events"] == []
-    assert body["control_messages"] == []
-    assert body["streaming"]["supported"] is False
-    assert body["streaming"]["events"] == []
-    assert body["streaming"]["control_messages"] == []
+    assert body["events"] == [
+        "session.status",
+        "partial",
+        "final",
+        "utterance.summary",
+        "error",
+    ]
+    assert body["control_messages"] == ["end", "pause", "resume", "cancel"]
+    assert body["streaming"]["supported"] is True
+    assert body["streaming"]["mode"] == "pseudo_streaming"
+    assert body["streaming"]["endpoint"] == "/v1/audio/stream"
+    assert body["streaming"]["events"] == body["events"]
+    assert body["streaming"]["control_messages"] == body["control_messages"]
+    assert "pcm_s16le" in body["streaming"]["input_formats"]
+    assert "webm" in body["streaming"]["input_formats"]
+    assert body["streaming"]["limits"]["max_frame_bytes"] > 0
+    assert body["limits"]["streaming"] == body["streaming"]["limits"]
     assert body["features"]["segments"] is True
     assert body["features"]["word_timestamps"] is False
     assert body["features"]["diarization"] is True

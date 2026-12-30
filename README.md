@@ -42,8 +42,10 @@ uv run asr-fake-worker --port 9001 --token <internal-token-from-secrets>
 ```
 
 See `config/` for example files and `docs/worker-contract.md` for the internal worker HTTP
-contract. Gateway logs are structured JSON on stdout; every response carries `X-Request-ID` and
-the same ID appears in request logs.
+contract. The versioned WebSocket streaming endpoint at `/v1/audio/stream` (gateway-buffered
+VAD utterance commits, pseudo-streaming partials for batch workers, controls, limits, and
+typed errors) is documented in `docs/streaming.md`. Gateway logs are structured JSON on stdout;
+every response carries `X-Request-ID` and the same ID appears in request logs.
 
 ## Qwen-HF GPU worker
 

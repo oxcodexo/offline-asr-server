@@ -6,7 +6,12 @@ from typing import Any
 
 import pytest
 
-from asr_gateway.config import ConfigError, LimitSettings, load_settings
+from asr_gateway.config import (
+    ConfigError,
+    LimitSettings,
+    StreamingSettings,
+    load_settings,
+)
 from tests.support import API_KEY, write_gateway_files, write_secrets_file
 
 
@@ -32,6 +37,78 @@ def test_limit_defaults_match_the_spec() -> None:
     assert limits.max_upload_bytes == 200 * 1024 * 1024
     assert limits.max_duration_seconds == 2 * 60 * 60
     assert limits.max_base64_bytes == 10 * 1024 * 1024
+
+
+def test_streaming_defaults_match_the_spec(tmp_path: Path) -> None:
+    files = write_gateway_files(tmp_path, worker_url="http://127.0.0.1:9001")
+
+    settings = load_settings(files.config, files.secrets)
+
+    defaults = StreamingSettings()
+    assert defaults.max_frame_bytes == 64 * 1024
+    assert defaults.max_message_bytes == 16 * 1024
+    assert defaults.max_session_duration_seconds == 300.0
+    assert defaults.max_concurrent_sessions == 16
+    assert defaults.max_utterance_seconds == 30.0
+    assert defaults.max_pending_utterances == 2
+    assert defaults.outgoing_queue_size == 32
+    assert defaults.max_buffered_bytes == 32 * 1024 * 1024
+    assert settings.gateway.streaming == defaults
+
+
+def test_streaming_settings_are_configurable(tmp_path: Path) -> None:
+    files = write_gateway_files(
+        tmp_path,
+        worker_url="http://127.0.0.1:9001",
+        streaming={
+            "max_frame_bytes": 4096,
+            "max_message_bytes": 2048,
+            "max_session_duration_seconds": 60.0,
+            "max_concurrent_sessions": 4,
+            "max_utterance_seconds": 12.5,
+            "max_pending_utterances": 5,
+            "outgoing_queue_size": 8,
+            "max_buffered_bytes": 1048576,
+        },
+    )
+
+    settings = load_settings(files.config, files.secrets)
+
+    streaming = settings.gateway.streaming
+    assert streaming.max_frame_bytes == 4096
+    assert streaming.max_message_bytes == 2048
+    assert streaming.max_session_duration_seconds == 60.0
+    assert streaming.max_concurrent_sessions == 4
+    assert streaming.max_utterance_seconds == 12.5
+    assert streaming.max_pending_utterances == 5
+    assert streaming.outgoing_queue_size == 8
+    assert streaming.max_buffered_bytes == 1048576
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"max_frame_bytes": 0},
+        {"max_message_bytes": 0},
+        {"max_session_duration_seconds": 0.0},
+        {"max_concurrent_sessions": 0},
+        {"max_utterance_seconds": 0.0},
+        {"max_pending_utterances": 0},
+        {"outgoing_queue_size": 0},
+        {"max_buffered_bytes": 0},
+    ],
+)
+def test_invalid_streaming_limits_fail_at_startup(
+    tmp_path: Path, overrides: dict[str, Any]
+) -> None:
+    key = next(iter(overrides))
+    files = write_gateway_files(
+        tmp_path,
+        worker_url="http://127.0.0.1:9001",
+        streaming=overrides,
+    )
+    with pytest.raises(ConfigError, match=key):
+        load_settings(files.config, files.secrets)
 
 
 def test_job_and_url_fetch_defaults_and_allowlist_parsing(tmp_path: Path) -> None:

@@ -111,6 +111,7 @@ def write_gateway_files(
     ops_port: int | None = None,
     chunk_max_seconds: float = 30.0,
     worker_concurrency: int = 1,
+    streaming: dict[str, Any] | None = None,
     models_dir: Path | str | None = None,
 ) -> GatewayFiles:
     model_path = root / "models" / model_id
@@ -147,6 +148,15 @@ def write_gateway_files(
             'host = "127.0.0.1"\n'
             f"port = {ops_port}\n"
         )
+    streaming_section = ""
+    if streaming is not None:
+        streaming_section = (
+            "\n[streaming]\n"
+            + "".join(
+                f"{key} = {_toml_value(value)}\n"
+                for key, value in streaming.items()
+            )
+        )
     allowlist = [] if url_allowlist is None else url_allowlist
     models_dir_line = (
         ""
@@ -176,6 +186,7 @@ def write_gateway_files(
         f"max_redirects = {url_max_redirects}\n"
         "\n[worker]\n"
         "request_timeout_seconds = 30.0\n"
+        f"{streaming_section}"
         "\n[manifest]\n"
         f"path = {json.dumps(str(manifest))}\n"
         f"{models_dir_line}",

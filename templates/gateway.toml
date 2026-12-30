@@ -66,6 +66,26 @@ min_speech_duration_ms = 250
 min_silence_duration_ms = 100
 speech_pad_ms = 30
 
+# Gateway-buffered WebSocket streaming limits (endpoint /v1/audio/stream).
+[streaming]
+# Maximum size of one binary audio WebSocket frame.
+max_frame_bytes = 65536
+# Maximum size of one text control message.
+max_message_bytes = 16384
+# Maximum session wall-clock time and decoded audio duration.
+max_session_duration_seconds = 300
+# Maximum simultaneous streaming sessions across the gateway process.
+max_concurrent_sessions = 16
+# Maximum samples/audio duration committed per utterance before forced split.
+max_utterance_seconds = 30
+# Bounded pending-utterance queue; overflow fails the session with
+# stream_backpressure instead of buffering unbounded audio.
+max_pending_utterances = 2
+# Bounded outbound event queue for slow-consumer protection.
+outgoing_queue_size = 32
+# Maximum buffered audio bytes per session (container uploads and PCM).
+max_buffered_bytes = 33554432
+
 [manifest]
 path = "models.toml"
 # Canonical read-only model directory scanned at startup and on admin rescan.
