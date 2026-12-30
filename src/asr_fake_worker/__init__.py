@@ -37,12 +37,16 @@ from asr_contracts import (
     WorkerTranscribeResponse,
 )
 from asr_contracts.http import (
+    CAPABILITY_PROBE_HEADER,
+    CAPABILITY_PROBE_VALUE,
     http_error_code,
     parse_bearer_token,
     resolve_request_id,
     validate_request_id,
 )
 from asr_fake_worker.logging_setup import configure_logging
+from asr_gateway.capabilities import default_capabilities, normalize_capabilities
+from asr_gateway.languages import canonicalize_languages
 from asr_logging import register_secret
 
 WORKER_VERSION = "0.1.0"
@@ -74,6 +78,8 @@ class FakeWorkerControl(BaseModel):
     health_failing: bool | None = None
     health_fail_count: int | None = Field(default=None, ge=0)
     block_all: bool | None = None
+    capabilities: dict[str, Any] | None = None
+    languages: list[str] | None = None
 
 
 class FakeWorkerRelease(BaseModel):
@@ -99,6 +105,8 @@ class FakeWorkerState:
     health_failing: bool = False
     health_fail_count: int = 0
     block_all: bool = False
+    capabilities: dict[str, Any] = field(default_factory=default_capabilities)
+    languages: list[str] = field(default_factory=list)
     request_count: int = 0
     started_count: int = 0
     in_flight: int = 0
@@ -121,6 +129,8 @@ class FakeWorkerState:
         self.health_failing = False
         self.health_fail_count = 0
         self.block_all = False
+        self.capabilities = default_capabilities()
+        self.languages = []
         self.request_count = 0
         self.started_count = 0
         self.in_flight = 0
@@ -147,6 +157,21 @@ class FakeWorkerState:
             self.health_fail_count = control.health_fail_count
         if control.block_all is not None:
             self.block_all = control.block_all
+        if control.capabilities is not None:
+            try:
+                normalized = normalize_capabilities(control.capabilities)
+            except ValueError as exc:
+                raise WorkerHttpError(
+                    f"invalid capabilities: {exc}", status_code=422
+                ) from None
+            self.capabilities = normalized
+        if control.languages is not None:
+            try:
+                self.languages = canonicalize_languages(control.languages)
+            except ValueError as exc:
+                raise WorkerHttpError(
+                    f"invalid languages: {exc}", status_code=422
+                ) from None
 
     def release(self, count: int | None) -> int:
         if count is None:
@@ -170,6 +195,8 @@ class FakeWorkerState:
             "health_failing": self.health_failing,
             "health_fail_count": self.health_fail_count,
             "block_all": self.block_all,
+            "capabilities": dict(self.capabilities),
+            "languages": list(self.languages),
             "request_count": self.request_count,
             "started_count": self.started_count,
             "in_flight": self.in_flight,
@@ -283,13 +310,13 @@ def create_fake_worker_app(
         return _worker_error_response(exc.status_code, str(exc.detail), code=code)
 
     @app.middleware("http")
-    async def request_logging_middleware(
-        request: Request, call_next: Any
-    ) -> Any:
+    async def request_logging_middleware(request: Request, call_next: Any) -> Any:
         started = time.perf_counter()
         request.state.request_id = resolve_request_id(
             request.headers.get("x-request-id")
         )
+        if request.headers.get(CAPABILITY_PROBE_HEADER) == CAPABILITY_PROBE_VALUE:
+            return await call_next(request)
         try:
             response = await call_next(request)
         except Exception:
@@ -336,12 +363,16 @@ def create_fake_worker_app(
         )
         logger.log(
             log_level,
-            "worker request completed" if status_code < 400 else "worker request failed",
+            "worker request completed"
+            if status_code < 400
+            else "worker request failed",
             extra=extra,
         )
         return response
 
-    @app.get("/health", response_model=WorkerHealth, dependencies=[Depends(require_token)])
+    @app.get(
+        "/health", response_model=WorkerHealth, dependencies=[Depends(require_token)]
+    )
     async def health() -> WorkerHealth:
         async with state.lock:
             failing = state.health_failing
@@ -358,12 +389,17 @@ def create_fake_worker_app(
         dependencies=[Depends(require_token)],
     )
     async def capabilities() -> WorkerCapabilities:
+        async with state.lock:
+            capability_map = dict(state.capabilities)
+            languages = list(state.languages)
         return WorkerCapabilities(
             worker=WORKER_NAME,
             version=WORKER_VERSION,
             adapters=["fake"],
-            supports_segments=True,
+            supports_segments=bool(capability_map["segments"]),
             supports_language=True,
+            capabilities=capability_map,
+            languages=languages,
         )
 
     @app.post(
@@ -481,7 +517,9 @@ def create_fake_worker_app(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run the deterministic fake ASR worker")
+    parser = argparse.ArgumentParser(
+        description="Run the deterministic fake ASR worker"
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9001)
     parser.add_argument("--token", required=True)

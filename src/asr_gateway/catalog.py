@@ -12,6 +12,7 @@ from typing import Any
 
 from asr_contracts.supervisor import CatalogSyncResponse
 from asr_gateway.audit import AuditService
+from asr_gateway.capabilities import tasks_for_capabilities
 from asr_gateway.control_store import ControlStore, StoredModel
 from asr_gateway.job_manager import JobManager
 from asr_gateway.job_store import JobStatus, JobStore
@@ -248,9 +249,7 @@ class CatalogService:
     def current_payload(self) -> dict[str, Any]:
         return manifest_to_payload(self.current_manifest())
 
-    def canonicalize_models(
-        self, references: list[str] | None
-    ) -> list[str] | None:
+    def canonicalize_models(self, references: list[str] | None) -> list[str] | None:
         if references is None:
             return None
         mapping: dict[str, str] = {}
@@ -448,7 +447,9 @@ class CatalogService:
                     enabled=entry.enabled,
                     in_toml=previous.in_toml if previous is not None else True,
                     source_enabled=(
-                        previous.source_enabled if previous is not None else entry.enabled
+                        previous.source_enabled
+                        if previous is not None
+                        else entry.enabled
                     ),
                     updated_at=(
                         previous.updated_at
@@ -510,7 +511,9 @@ class CatalogService:
             await self._wait_for_model_drain(model_id)
         return transition_entries
 
-    def _restore_registry(self, entries: list[ModelEntry] | None, ids: set[str]) -> None:
+    def _restore_registry(
+        self, entries: list[ModelEntry] | None, ids: set[str]
+    ) -> None:
         self._transitioning.difference_update(ids)
         if entries is not None:
             self._registry.replace_models(entries)
@@ -579,9 +582,7 @@ class CatalogService:
                     outcome="failure",
                     detail={"error": str(exc)},
                 )
-                raise CatalogError(
-                    422, str(exc), code="invalid_model"
-                ) from None
+                raise CatalogError(422, str(exc), code="invalid_model") from None
             generation = self._store.catalog_generation() + 1
             try:
                 await self._commit_candidate(
@@ -759,6 +760,7 @@ class CatalogService:
             "chunk_max_seconds": definition.get("chunk_max_seconds"),
             "languages": list(definition.get("languages") or []),
             "capabilities": dict(definition.get("capabilities") or {}),
+            "tasks": tasks_for_capabilities(definition.get("capabilities") or {}),
             "worker_concurrency": definition.get("worker_concurrency"),
             "adapter_options": dict(definition.get("adapter_options") or {}),
             "updated_at": model.updated_at,
@@ -1044,9 +1046,7 @@ class CatalogService:
         }
 
 
-def _changed_definition_fields(
-    old: dict[str, Any], new: dict[str, Any]
-) -> list[str]:
+def _changed_definition_fields(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
     fields: list[str] = []
     for key in sorted(set(old) | set(new)):
         if key == "enabled":

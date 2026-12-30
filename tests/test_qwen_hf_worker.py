@@ -201,6 +201,21 @@ def test_health_and_capabilities_require_internal_token(tmp_path: Path) -> None:
         "adapters": ["fihria"],
         "supports_segments": True,
         "supports_language": True,
+        "capabilities": {
+            "segments": True,
+            "word_timestamps": False,
+            "diarization": False,
+            "translation": False,
+            "speech_translation_targets": [],
+            "language_detection": False,
+            "prompt_support": False,
+            "streaming": False,
+            "alignment": False,
+            "refinement": False,
+            "vocal_isolation": False,
+            "dictation_readiness": False,
+        },
+        "languages": [],
     }
 
 
@@ -520,12 +535,12 @@ def test_worker_logs_worker_model_request_ids_without_transcript_or_token(
     assert secret_transcript not in output
     assert TOKEN not in output
     records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
-    completed = [record for record in records if record.get("event") == "request.completed"]
+    completed = [
+        record for record in records if record.get("event") == "request.completed"
+    ]
     assert completed
     transcribe_log = next(
-        record
-        for record in completed
-        if record.get("request_id") == "log-request-123"
+        record for record in completed if record.get("request_id") == "log-request-123"
     )
     assert transcribe_log["worker_id"] == "worker-test"
     assert transcribe_log["model_id"] == "fihria-asr-0.6b"

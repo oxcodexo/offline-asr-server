@@ -7,7 +7,15 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from asr_contracts import WorkerTranscribeRequest, WorkerTranscribeResponse
+from asr_contracts import (
+    WorkerCapabilities,
+    WorkerTranscribeRequest,
+    WorkerTranscribeResponse,
+)
+from asr_contracts.http import (
+    CAPABILITY_PROBE_HEADER,
+    CAPABILITY_PROBE_VALUE,
+)
 from asr_gateway.manifest import ModelEntry
 
 
@@ -41,6 +49,56 @@ class WorkerClient:
     def __init__(self, *, internal_token: str, request_timeout_seconds: float) -> None:
         self._internal_token = internal_token
         self._request_timeout_seconds = request_timeout_seconds
+
+    async def capabilities(
+        self,
+        *,
+        base_url: str,
+        timeout_seconds: float | None = None,
+    ) -> WorkerCapabilities:
+        """Fetch a live worker's capability report without starting it."""
+
+        timeout_value = (
+            self._request_timeout_seconds
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        headers = {
+            "Authorization": f"Bearer {self._internal_token}",
+            CAPABILITY_PROBE_HEADER: CAPABILITY_PROBE_VALUE,
+        }
+        timeout = httpx.Timeout(timeout_value, connect=min(timeout_value, 1.0))
+        try:
+            async with httpx.AsyncClient(
+                base_url=base_url,
+                headers=headers,
+                timeout=timeout,
+                trust_env=False,
+            ) as client:
+                response = await client.get("/capabilities")
+        except httpx.HTTPError as exc:
+            raise WorkerError(
+                "worker capability request failed",
+                code="worker_unavailable",
+                retryable=True,
+            ) from exc
+        if response.status_code >= 400:
+            message, code, retryable = _parse_error_response(
+                response, status_code=response.status_code
+            )
+            raise WorkerError(
+                message,
+                status_code=response.status_code,
+                code=code,
+                retryable=retryable,
+            )
+        try:
+            payload = response.json()
+            return WorkerCapabilities.model_validate(payload)
+        except (ValueError, ValidationError) as exc:
+            raise _invalid_response(
+                "worker returned an invalid capability response shape"
+            ) from exc
 
     async def transcribe(
         self,
@@ -136,11 +194,11 @@ def _parse_error_response(
     if not isinstance(error, dict):
         return default_message, default_code, default_retryable
     raw_message = error.get("message")
-    message = raw_message if isinstance(raw_message, str) and raw_message else default_message
+    message = (
+        raw_message if isinstance(raw_message, str) and raw_message else default_message
+    )
     raw_code = error.get("code")
     code = raw_code if isinstance(raw_code, str) and raw_code else default_code
     raw_retryable = error.get("retryable")
-    retryable = (
-        raw_retryable if isinstance(raw_retryable, bool) else default_retryable
-    )
+    retryable = raw_retryable if isinstance(raw_retryable, bool) else default_retryable
     return message, code, retryable

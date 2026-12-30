@@ -57,9 +57,7 @@ class RecordingRuntime:
     ) -> None:
         if self.load_error is not None:
             raise self.load_error
-        self.load_calls.append(
-            (snapshot, gpu_id, gpu_memory_utilization, options)
-        )
+        self.load_calls.append((snapshot, gpu_id, gpu_memory_utilization, options))
 
     def generate_batch(
         self,
@@ -184,7 +182,9 @@ def test_startup_runtime_failure_is_retryable_and_clear(
     config = make_config(tmp_path)
     runtime = RecordingRuntime(load_error=RuntimeError("CUDA is not available"))
 
-    with pytest.raises(WorkerStartupError, match="failed to load the model snapshot") as excinfo:
+    with pytest.raises(
+        WorkerStartupError, match="failed to load the model snapshot"
+    ) as excinfo:
         create_worker_app(config, runtime=runtime)
 
     assert excinfo.value.code == "startup_failed"
@@ -231,6 +231,21 @@ def test_health_and_capabilities_require_internal_token(tmp_path: Path) -> None:
         "adapters": ["voxtral-realtime"],
         "supports_segments": True,
         "supports_language": True,
+        "capabilities": {
+            "segments": True,
+            "word_timestamps": False,
+            "diarization": False,
+            "translation": False,
+            "speech_translation_targets": [],
+            "language_detection": False,
+            "prompt_support": False,
+            "streaming": False,
+            "alignment": False,
+            "refinement": False,
+            "vocal_isolation": False,
+            "dictation_readiness": False,
+        },
+        "languages": [],
     }
 
 
@@ -626,7 +641,9 @@ def test_worker_logs_worker_model_request_ids_without_transcript_or_token(
     configure_logging(logging.INFO)
     config = make_config(tmp_path)
     secret_transcript = "SECRET_TRANSCRIPT_SHOULD_NOT_BE_LOGGED"
-    runtime = RecordingRuntime(outputs=[f"language Arabic<asr_text>{secret_transcript}"])
+    runtime = RecordingRuntime(
+        outputs=[f"language Arabic<asr_text>{secret_transcript}"]
+    )
     app = create_worker_app(config, runtime=runtime)
     audio = write_chunk_wav(tmp_path / "chunk.wav", 1.0)
 
@@ -652,9 +669,7 @@ def test_worker_logs_worker_model_request_ids_without_transcript_or_token(
     ]
     assert completed
     transcribe_log = next(
-        record
-        for record in completed
-        if record.get("request_id") == "log-request-123"
+        record for record in completed if record.get("request_id") == "log-request-123"
     )
     assert transcribe_log["component"] == "worker-transformers5"
     assert transcribe_log["worker_id"] == "worker-test"

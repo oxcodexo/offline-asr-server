@@ -15,7 +15,9 @@ from asr_gateway.manifest import (
     validate_manifest,
 )
 
-EXAMPLE_MANIFEST = Path(__file__).resolve().parents[1] / "config" / "models.example.toml"
+EXAMPLE_MANIFEST = (
+    Path(__file__).resolve().parents[1] / "config" / "models.example.toml"
+)
 
 TEMPLATE_ADAPTERS = {
     "fihria-asr-0.6b": "fihria",
@@ -86,9 +88,13 @@ def render_model(**fields: Any) -> str:
         if isinstance(value, bool):
             rendered = str(value).lower()
         elif isinstance(value, dict):
-            rendered = "{ " + ", ".join(
-                f"{name} = {json.dumps(item)}" for name, item in value.items()
-            ) + " }"
+            rendered = (
+                "{ "
+                + ", ".join(
+                    f"{name} = {json.dumps(item)}" for name, item in value.items()
+                )
+                + " }"
+            )
         else:
             rendered = json.dumps(value)
         lines.append(f"{key} = {rendered}")
@@ -165,7 +171,20 @@ def test_manifest_supports_every_model_field(tmp_path: Path) -> None:
     assert entry.idle_ttl_seconds == 1200
     assert entry.chunk_max_seconds == 45
     assert entry.languages == ["ary", "ar"]
-    assert entry.capabilities == {"segments": True, "translation": False}
+    assert entry.capabilities == {
+        "segments": True,
+        "word_timestamps": False,
+        "diarization": False,
+        "translation": False,
+        "speech_translation_targets": [],
+        "language_detection": False,
+        "prompt_support": False,
+        "streaming": False,
+        "alignment": False,
+        "refinement": False,
+        "vocal_isolation": False,
+        "dictation_readiness": False,
+    }
     assert entry.adapter_options == {"max_new_tokens": 512, "batch_size": 4}
     assert entry.worker_concurrency == 2
 
@@ -198,6 +217,14 @@ def test_manifest_defaults_apply_to_minimal_entries(tmp_path: Path) -> None:
         "word_timestamps": False,
         "diarization": False,
         "translation": False,
+        "speech_translation_targets": [],
+        "language_detection": False,
+        "prompt_support": False,
+        "streaming": False,
+        "alignment": False,
+        "refinement": False,
+        "vocal_isolation": False,
+        "dictation_readiness": False,
     }
     assert entry.adapter_options == {}
     assert entry.worker_concurrency == 1
@@ -402,19 +429,25 @@ def test_unknown_capability_is_rejected(tmp_path: Path) -> None:
         )
 
 
-def test_unsupported_v1_capability_cannot_be_enabled(tmp_path: Path) -> None:
-    with pytest.raises(ManifestError, match="unsupported v1 capabilities"):
-        load_manifest(
-            write_manifest(
-                tmp_path,
-                render_model(
-                    id="fake-echo",
-                    enabled=False,
-                    adapter="fake",
-                    capabilities={"segments": True, "diarization": True},
-                ),
-            )
+def test_expanded_capabilities_are_accepted_in_manifests(tmp_path: Path) -> None:
+    entry = load_manifest(
+        write_manifest(
+            tmp_path,
+            render_model(
+                id="fake-echo",
+                enabled=False,
+                adapter="fake",
+                capabilities={
+                    "segments": True,
+                    "diarization": True,
+                    "translation": True,
+                    "speech_translation_targets": ["en", "fr"],
+                },
+            ),
         )
+    ).models[0]
+    assert entry.capabilities["diarization"] is True
+    assert entry.capabilities["speech_translation_targets"] == ["en", "fr"]
 
 
 @pytest.mark.parametrize("bad_id", ["Uppercase", "-leading", "has space", "bad/name"])
@@ -524,7 +557,9 @@ def test_gpu_ids_must_be_non_negative_and_unique(tmp_path: Path) -> None:
         )
 
 
-def test_tensor_parallel_size_must_equal_the_number_of_listed_gpus(tmp_path: Path) -> None:
+def test_tensor_parallel_size_must_equal_the_number_of_listed_gpus(
+    tmp_path: Path,
+) -> None:
     snapshot = create_snapshot(tmp_path / "snapshot", "fake")
     with pytest.raises(ManifestError, match="tensor_parallel_size"):
         load_manifest(

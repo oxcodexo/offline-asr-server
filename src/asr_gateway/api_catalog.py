@@ -58,6 +58,32 @@ def build_api_catalog(
             notes=["Disabled models are never listed.", "Aliases are included."],
         ),
         _endpoint(
+            "GET",
+            "/.well-known/asr-capabilities",
+            "Public capability discovery",
+            auth="none",
+            description=(
+                "Unauthenticated versioned discovery document generated from the "
+                "live catalogue and reachable worker capability reports."
+            ),
+            curl='curl -sS "$BASE_URL/.well-known/asr-capabilities"',
+        ),
+        _endpoint(
+            "GET",
+            "/v1/capabilities",
+            "Discover live capabilities for the caller",
+            auth="Bearer API key",
+            description=(
+                "Versioned discovery document generated from the live model "
+                "catalogue and reachable worker capability reports."
+            ),
+            curl=f'curl -sS -H "Authorization: Bearer {asr}" "$BASE_URL/v1/capabilities"',
+            notes=[
+                "Includes supported endpoints, input formats, features, limits, and models.",
+                "Matches the public /.well-known/asr-capabilities schema.",
+            ],
+        ),
+        _endpoint(
             "POST",
             "/v1/audio/transcriptions",
             "Synchronous transcription",
@@ -72,8 +98,18 @@ def build_api_catalog(
                     "file": "audio file (required)",
                     "model": "model ID or alias (required)",
                     "language": "optional language hint",
+                    "prompt": "optional prompt hint (capability-gated)",
                     "response_format": "json | text | verbose_json | srt | vtt",
-                    "timestamp_granularities[]": "segment",
+                    "timestamp_granularities[]": "segment | word",
+                    "diarization": "boolean (capability-gated)",
+                    "task": "transcribe | translate",
+                    "target_language": "translation target language",
+                    "stream": "boolean (rejected when streaming is unavailable)",
+                    "alignment": "boolean (capability-gated)",
+                    "refinement": "boolean (capability-gated)",
+                    "vocal_isolation": "boolean (capability-gated)",
+                    "dictation": "boolean (capability-gated)",
+                    "language_detection": "boolean (capability-gated)",
                     "adapter_options": "JSON object string",
                 },
             },
@@ -83,8 +119,7 @@ def build_api_catalog(
                 '"$BASE_URL/v1/audio/transcriptions"'
             ),
             notes=[
-                "Limits: max_upload_bytes, sync_max_duration_seconds, "
-                "sync_max_wait_seconds.",
+                "Limits: max_upload_bytes, sync_max_duration_seconds, sync_max_wait_seconds.",
                 "Per-key rate limit defaults to 60 requests/minute.",
             ],
         ),
@@ -128,8 +163,7 @@ def build_api_catalog(
             auth="Bearer API key",
             description="Only the owning API key can fetch the job.",
             curl=(
-                f'curl -sS -H "Authorization: Bearer {asr}" '
-                '"$BASE_URL/v1/jobs/JOB_ID"'
+                f'curl -sS -H "Authorization: Bearer {asr}" "$BASE_URL/v1/jobs/JOB_ID"'
             ),
         ),
         _endpoint(
@@ -149,8 +183,7 @@ def build_api_catalog(
             auth="Bearer API key",
             description="Aborts active work and removes stored job metadata.",
             curl=(
-                f'curl -sS -X DELETE -H "Authorization: Bearer {asr}" '
-                '"$BASE_URL/v1/jobs/JOB_ID"'
+                f'curl -sS -X DELETE -H "Authorization: Bearer {asr}" "$BASE_URL/v1/jobs/JOB_ID"'
             ),
         ),
     ]
@@ -202,11 +235,9 @@ def build_api_catalog(
             "Stored model catalog",
             auth=admin_auth,
             description=(
-                "All definitions in control.sqlite3, including disabled and "
-                "not-in-TOML entries."
+                "All definitions in control.sqlite3, including disabled and not-in-TOML entries."
             ),
-            curl=f'curl -sS -H "Authorization: Bearer {admin}" '
-            '"$BASE_URL/v1/admin/models/catalog"',
+            curl=f'curl -sS -H "Authorization: Bearer {admin}" "$BASE_URL/v1/admin/models/catalog"',
         ),
         _endpoint(
             "POST",
@@ -340,7 +371,7 @@ def build_api_catalog(
             curl=(
                 f'curl -sS -X PATCH -H "Authorization: Bearer {admin}" '
                 '-H "Content-Type: application/json" '
-                '-d \'{"rate_limit_per_minute":120}\' '
+                "-d '{\"rate_limit_per_minute\":120}' "
                 '"$BASE_URL/v1/admin/keys/KEY_ID"'
             ),
         ),
@@ -379,11 +410,13 @@ def build_api_catalog(
                 "Revokes the key immediately and keeps it as a tombstone. "
                 "The key can no longer authenticate. Optionally cancels its jobs."
             ),
-            request={"json": {"cancel_jobs": "boolean (default false)", "reason": "string"}},
+            request={
+                "json": {"cancel_jobs": "boolean (default false)", "reason": "string"}
+            },
             curl=(
                 f'curl -sS -X POST -H "Authorization: Bearer {admin}" '
                 '-H "Content-Type: application/json" '
-                '-d \'{"cancel_jobs":true}\' '
+                "-d '{\"cancel_jobs\":true}' "
                 '"$BASE_URL/v1/admin/keys/KEY_ID/revoke"'
             ),
             notes=["DELETE /v1/admin/keys/{key_id} is equivalent."],

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from asr_gateway.capabilities import default_capabilities, normalize_capabilities
+from asr_gateway.languages import canonicalize_languages
 
 
 class WorkerModel(BaseModel):
@@ -77,6 +80,18 @@ class WorkerCapabilities(BaseModel):
     adapters: list[str]
     supports_segments: bool
     supports_language: bool
+    capabilities: dict[str, Any] = Field(default_factory=default_capabilities)
+    languages: list[str] = Field(default_factory=list)
+
+    @field_validator("capabilities")
+    @classmethod
+    def _validate_capabilities(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return normalize_capabilities(value)
+
+    @field_validator("languages")
+    @classmethod
+    def _validate_languages(cls, value: list[str]) -> list[str]:
+        return canonicalize_languages(value)
 
 
 class WorkerErrorDetail(BaseModel):
