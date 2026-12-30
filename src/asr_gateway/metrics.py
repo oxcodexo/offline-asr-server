@@ -224,6 +224,18 @@ class Metrics:
             ("model",),
             lock=self._lock,
         )
+        self.sync_requests_total = _Counter(
+            "asr_sync_requests_total",
+            "Total synchronous transcription requests by terminal status.",
+            ("model", "status"),
+            lock=self._lock,
+        )
+        self.sync_request_cancellations_total = _Counter(
+            "asr_sync_request_cancellations_total",
+            "Total synchronous request cancellation outcomes.",
+            ("model", "outcome"),
+            lock=self._lock,
+        )
 
     # -- recording helpers -------------------------------------------------
 
@@ -265,6 +277,14 @@ class Metrics:
     def record_job_failure(self, model: str) -> None:
         self.job_failures_total.inc({"model": model})
 
+    def record_sync_request(self, model: str, status: str) -> None:
+        self.sync_requests_total.inc({"model": model, "status": status})
+
+    def record_sync_request_cancellation(self, model: str, outcome: str) -> None:
+        self.sync_request_cancellations_total.inc(
+            {"model": model, "outcome": outcome}
+        )
+
     # -- rendering ---------------------------------------------------------
 
     def render(
@@ -285,6 +305,8 @@ class Metrics:
             self.chunk_failures_total,
             self.worker_call_failures_total,
             self.job_failures_total,
+            self.sync_requests_total,
+            self.sync_request_cancellations_total,
         ):
             lines.extend(family.render_lines())
 

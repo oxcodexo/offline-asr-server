@@ -124,6 +124,45 @@ def build_api_catalog(
             ],
         ),
         _endpoint(
+            "GET",
+            "/v1/requests",
+            "List tracked synchronous requests",
+            auth="Bearer API key",
+            description=(
+                "Lists bounded status metadata for the caller key's recent "
+                "synchronous transcription requests. Transcript bodies are never stored."
+            ),
+            curl=f'curl -sS -H "Authorization: Bearer {asr}" "$BASE_URL/v1/requests"',
+        ),
+        _endpoint(
+            "GET",
+            "/v1/requests/{request_id}",
+            "Fetch one tracked synchronous request",
+            auth="Bearer API key",
+            description=(
+                "Only the owning API key can inspect the request. Reports "
+                "cancel_requested and work_may_continue semantics."
+            ),
+            curl=(
+                f'curl -sS -H "Authorization: Bearer {asr}" '
+                '"$BASE_URL/v1/requests/REQUEST_ID"'
+            ),
+        ),
+        _endpoint(
+            "POST",
+            "/v1/requests/{request_id}/cancel",
+            "Cancel an owned synchronous request",
+            auth="Bearer API key",
+            description=(
+                "Queued requests are cancelled before dispatch. In-flight worker "
+                "calls cannot be force-stopped and report work_may_continue."
+            ),
+            curl=(
+                f'curl -sS -X POST -H "Authorization: Bearer {asr}" '
+                '"$BASE_URL/v1/requests/REQUEST_ID/cancel"'
+            ),
+        ),
+        _endpoint(
             "POST",
             "/v1/jobs",
             "Create an asynchronous transcription job",
@@ -429,6 +468,40 @@ def build_api_catalog(
             curl=(
                 f'curl -sS -X POST -H "Authorization: Bearer {admin}" '
                 '"$BASE_URL/v1/admin/keys/legacy-notice/ack"'
+            ),
+        ),
+        _endpoint(
+            "GET",
+            "/v1/admin/requests",
+            "List all tracked synchronous requests",
+            auth=admin_auth,
+            description=(
+                "Filter by status, model, owner, api_key_label, request_id, "
+                "and free-text search."
+            ),
+            curl=(
+                f'curl -sS -H "Authorization: Bearer {admin}" '
+                '"$BASE_URL/v1/admin/requests"'
+            ),
+        ),
+        _endpoint(
+            "GET",
+            "/v1/admin/requests/{request_id}",
+            "Inspect one tracked synchronous request",
+            auth=admin_auth,
+            curl=(
+                f'curl -sS -H "Authorization: Bearer {admin}" '
+                '"$BASE_URL/v1/admin/requests/REQUEST_ID"'
+            ),
+        ),
+        _endpoint(
+            "POST",
+            "/v1/admin/requests/{request_id}/cancel",
+            "Cancel any tracked synchronous request",
+            auth=admin_auth,
+            curl=(
+                f'curl -sS -X POST -H "Authorization: Bearer {admin}" '
+                '"$BASE_URL/v1/admin/requests/REQUEST_ID/cancel"'
             ),
         ),
         _endpoint(

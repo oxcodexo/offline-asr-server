@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}Requests — ASR Gateway Admin{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Sync requests</h1>
+    <p class="muted">Tracked synchronous transcription requests across keys and models. Transcript bodies are never stored here.</p>
+  </div>
+</div>
+
+<section class="panel">
+  <form method="get" action="/admin/requests" class="filters">
+    <label>Status
+      <select name="status">
+        <option value="">All</option>
+        {% for value in ["queued", "running", "succeeded", "failed", "cancelled"] %}
+        <option value="{{ value }}" {{ "selected" if filters.status == value else "" }}>{{ value }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Model
+      <input name="model" type="text" value="{{ filters.model }}" placeholder="model ID or alias">
+    </label>
+    <label>Owner label
+      <input name="owner" type="text" value="{{ filters.owner }}" placeholder="API key label">
+    </label>
+    <label>Search
+      <input name="search" type="text" value="{{ filters.search }}" placeholder="request ID, owner, model">
+    </label>
+    <button type="submit" class="btn">Filter</button>
+    <a class="btn" href="/admin/requests">Reset</a>
+  </form>
+  <div class="summary-row">
+    {% for name in ["queued", "running", "succeeded", "failed", "cancelled"] %}
+    <span class="chip">{{ name }}: {{ summary.by_status.get(name, 0) }}</span>
+    {% endfor %}
+    <span class="muted">total matching: {{ total }}</span>
+  </div>
+</section>
+
+<section class="panel">
+  {% if requests %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Request</th><th>Status</th><th>Model</th><th>Owner</th><th>Format</th><th>Created</th><th>Expires</th><th>Error</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in requests %}
+        <tr>
+          <td><code>{{ item.request_id }}</code></td>
+          <td>
+            <span class="status status-{{ item.status }}">{{ item.status }}</span>
+            {% if item.cancel_requested %}<div class="muted small">cancel requested{% if item.work_may_continue %} · work may continue{% endif %}</div>{% endif %}
+          </td>
+          <td><code>{{ item.model }}</code></td>
+          <td class="small">
+            {{ item.owner }}
+            {% if item.owner_key_id %}<div class="muted"><code>{{ item.owner_key_id }}</code></div>{% endif %}
+          </td>
+          <td>{{ item.response_format }}</td>
+          <td class="small">{{ item.created_at|ts }}</td>
+          <td class="small">{{ item.expires_at|ts }}</td>
+          <td class="small">{% if item.error %}<span class="error-text">{{ item.error.code }}</span>{% else %}—{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if has_more or offset > 0 %}
+  <div class="pager">
+    {% if offset > 0 %}
+    <a class="btn btn-small" href="/admin/requests?{{ prev_query }}">Previous</a>
+    {% endif %}
+    {% if has_more %}
+    <a class="btn btn-small" href="/admin/requests?{{ next_query }}">Next</a>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% else %}
+  <p class="muted empty">No requests match these filters.</p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -19,6 +19,7 @@ from asr_gateway.manifest import ModelRegistry
 from asr_gateway.metrics import Metrics
 from asr_gateway.observability import RecentErrorStore
 from asr_gateway.rate_limit import RateLimiter
+from asr_gateway.request_store import RequestStore
 from asr_gateway.scheduler import SchedulerRegistry
 from asr_gateway.vad import VoiceActivityDetector
 from asr_gateway.worker_client import WorkerClient
@@ -79,6 +80,10 @@ def get_request_id(request: Request) -> str:
 
 def get_job_store(request: Request) -> JobStore:
     return cast(JobStore, request.app.state.job_store)
+
+
+def get_request_store(request: Request) -> RequestStore:
+    return cast(RequestStore, request.app.state.request_store)
 
 
 def get_job_manager(request: Request) -> JobManager:

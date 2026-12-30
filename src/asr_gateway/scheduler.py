@@ -32,6 +32,10 @@ class SchedulerCancelled(Exception):
     """Scheduled work was removed before it could execute."""
 
 
+class SyncRequestCancelled(Exception):
+    """A queued synchronous request was removed before dispatch."""
+
+
 class ScheduledOperation(Protocol[T_co]):
     """A worker call split into preparation and non-preemptive execution."""
 
@@ -52,6 +56,7 @@ class _Entry[T]:
     future: asyncio.Future[T]
     deadline: float | None = None
     job_id: str | None = None
+    request_id: str | None = None
     state: _State = "queued"
     cancelled: bool = False
     task: asyncio.Task[None] | None = None
@@ -219,7 +224,13 @@ class ModelScheduler:
 
     # -- scheduled calls ----------------------------------------------------
 
-    async def run_sync(self, operation: ScheduledOperation[T], *, timeout: float) -> T:
+    async def run_sync(
+        self,
+        operation: ScheduledOperation[T],
+        *,
+        timeout: float,
+        request_id: str | None = None,
+    ) -> T:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         if deadline <= loop.time():
@@ -229,6 +240,7 @@ class ModelScheduler:
             operation=operation,
             future=loop.create_future(),
             deadline=deadline,
+            request_id=request_id,
         )
         entry.timer = loop.call_at(deadline, self._expire_sync_entry, entry)
         self._sync_waiters.append(entry)
@@ -238,6 +250,29 @@ class ModelScheduler:
         except asyncio.CancelledError:
             await self._abort_entry(entry)
             raise
+
+    def cancel_sync(self, request_id: str) -> str:
+        """Remove a queued sync request; executing calls are never preempted."""
+
+        for entry in list(self._sync_waiters):
+            if entry.request_id != request_id or entry.state != "queued":
+                continue
+            self._remove_waiter(entry)
+            if entry.timer is not None:
+                entry.timer.cancel()
+                entry.timer = None
+            entry.state = "done"
+            if not entry.future.done():
+                entry.future.set_exception(SyncRequestCancelled())
+            return "queued_cancelled"
+        for entry in self._entries_by_task.values():
+            if (
+                entry.kind == "sync"
+                and entry.request_id == request_id
+                and entry.state in {"preparing", "executing"}
+            ):
+                return "work_may_continue"
+        return "unchanged"
 
     async def run_async_chunk(self, job_id: str, operation: ScheduledOperation[T]) -> T:
         if job_id in self._cancelled_jobs:
@@ -553,5 +588,6 @@ __all__ = [
     "ScheduledOperation",
     "SchedulerCancelled",
     "SchedulerRegistry",
+    "SyncRequestCancelled",
     "SyncWaitTimeout",
 ]

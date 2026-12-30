@@ -30,9 +30,16 @@ from asr_gateway.request_context import (
     get_recent_errors,
     get_registry,
     get_request_id,
+    get_request_store,
     get_schedulers,
     get_settings,
     get_worker_router,
+)
+from asr_gateway.request_routes import apply_request_cancellation
+from asr_gateway.request_store import (
+    RequestStatus,
+    RequestStore,
+    serialize_request,
 )
 from asr_gateway.supervisor_client import SupervisorUnavailable, WorkerStartupFailed
 from asr_gateway.validation import resolve_model_reference
@@ -244,6 +251,17 @@ async def _overview_payload(request: Request) -> dict[str, Any]:
             "failed": 0,
             "cancelled": 0,
         }
+    request_store = getattr(request.app.state, "request_store", None)
+    if isinstance(request_store, RequestStore):
+        requests_by_status = request_store.count_by_status()
+    else:
+        requests_by_status = {
+            "queued": 0,
+            "running": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "cancelled": 0,
+        }
     entries, supervisor_error = await _model_states(request)
     payload: dict[str, Any] = {
         "object": "overview",
@@ -255,6 +273,14 @@ async def _overview_payload(request: Request) -> dict[str, Any]:
             "by_status": jobs,
             **{
                 name: jobs.get(name, 0)
+                for name in ("queued", "running", "succeeded", "failed", "cancelled")
+            },
+        },
+        "requests": {
+            "total": sum(requests_by_status.values()),
+            "by_status": requests_by_status,
+            **{
+                name: requests_by_status.get(name, 0)
                 for name in ("queued", "running", "succeeded", "failed", "cancelled")
             },
         },
@@ -1060,6 +1086,133 @@ def register_admin_routes(app: Any) -> None:
             detail={"status": record.status.value, "owner": record.owner},
         )
         return Response(status_code=204)
+
+    @admin.get("/requests")
+    async def list_all_requests(
+        request: Request,
+        status: str | None = None,
+        model: str | None = None,
+        owner: str | None = None,
+        api_key_label: str | None = None,
+        request_id: str | None = None,
+        search: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=MAX_ADMIN_PAGE_LIMIT)] = (
+            DEFAULT_ADMIN_JOB_LIMIT
+        ),
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> dict[str, Any]:
+        store: RequestStore = get_request_store(request)
+        status_filter: RequestStatus | None = None
+        if status is not None and status.strip():
+            try:
+                status_filter = RequestStatus(status.strip().lower())
+            except ValueError:
+                allowed = ", ".join(item.value for item in RequestStatus)
+                raise ApiError(
+                    422,
+                    f"Invalid request status {status!r}. Allowed values: {allowed}.",
+                    code="invalid_status",
+                    param="status",
+                ) from None
+        model_filter: str | None = None
+        if model is not None:
+            stripped = model.strip()
+            if stripped:
+                resolved = get_registry(request).resolve(stripped)
+                model_filter = resolved.id if resolved is not None else stripped
+            else:
+                model_filter = ""
+        if (
+            owner is not None
+            and api_key_label is not None
+            and owner != api_key_label
+        ):
+            raise ApiError(
+                422,
+                "owner and api_key_label must match when both are supplied.",
+                code="invalid_filter",
+                param="api_key_label",
+            )
+        owner_filter = owner if owner is not None else api_key_label
+        search_filter = search.strip() if search is not None and search.strip() else None
+        request_id_filter = (
+            request_id.strip() if request_id is not None and request_id.strip() else None
+        )
+        records, total = store.list_requests(
+            owner=owner_filter,
+            status=status_filter,
+            model=model_filter,
+            request_id=request_id_filter,
+            search=search_filter,
+            limit=limit,
+            offset=offset,
+        )
+        counts = store.count_by_status(owner=owner_filter, model=model_filter)
+        summary: dict[str, Any] = {
+            "total": sum(counts.values()),
+            "by_status": counts,
+            "queued": counts.get("queued", 0),
+            "running": counts.get("running", 0),
+            "succeeded": counts.get("succeeded", 0),
+            "failed": counts.get("failed", 0),
+            "cancelled": counts.get("cancelled", 0),
+        }
+        return {
+            "object": "list",
+            "data": [
+                serialize_request(record, admin=True) for record in records
+            ],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(records) < total,
+            "filters": {
+                "status": status_filter.value if status_filter is not None else None,
+                "model": model_filter,
+                "owner": owner_filter,
+                "request_id": request_id_filter,
+                "search": search_filter,
+            },
+            "summary": summary,
+        }
+
+    @admin.get("/requests/{request_id}")
+    async def get_admin_request(request_id: str, request: Request) -> dict[str, Any]:
+        record = get_request_store(request).get_request(request_id)
+        if record is None:
+            raise ApiError(
+                404,
+                "The requested request does not exist.",
+                code="request_not_found",
+                param="request_id",
+            )
+        return serialize_request(record, admin=True)
+
+    @admin.post("/requests/{request_id}/cancel")
+    async def cancel_admin_request(request_id: str, request: Request) -> dict[str, Any]:
+        store = get_request_store(request)
+        record = store.get_request(request_id)
+        if record is None:
+            _audit(
+                request,
+                "requests.cancel",
+                target=request_id,
+                outcome="failure",
+                detail={"error": "request_not_found"},
+            )
+            raise ApiError(
+                404,
+                "The requested request does not exist.",
+                code="request_not_found",
+                param="request_id",
+            )
+        updated = apply_request_cancellation(
+            request,
+            record,
+            actor_label=_admin_actor(request),
+            session_id=_admin_session(request),
+        )
+        return serialize_request(updated, admin=True)
 
     @admin.get("/audit")
     async def list_audit(

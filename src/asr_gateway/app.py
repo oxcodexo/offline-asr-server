@@ -54,17 +54,33 @@ from asr_gateway.middleware import install_request_context_middleware
 from asr_gateway.observability import RecentErrorStore
 from asr_gateway.rate_limit import RateLimiter
 from asr_gateway.request_context import (
+    get_audit_service,
     get_capability_resolver,
     get_job_manager,
+    get_metrics,
     get_registry,
     get_request_id,
+    get_request_store,
     get_schedulers,
     get_settings,
     get_vad_detector,
     get_worker_client,
     get_worker_router,
 )
-from asr_gateway.scheduler import SchedulerRegistry, SyncWaitTimeout
+from asr_gateway.request_routes import (
+    register_request_routes,
+    request_cancelled_error,
+)
+from asr_gateway.request_store import TERMINAL_STATUSES as REQUEST_TERMINAL_STATUSES
+from asr_gateway.request_store import (
+    RequestStatus,
+    RequestStore,
+)
+from asr_gateway.scheduler import (
+    SchedulerRegistry,
+    SyncRequestCancelled,
+    SyncWaitTimeout,
+)
 from asr_gateway.supervisor_client import (
     SupervisorClient,
     SupervisorUnavailable,
@@ -89,6 +105,31 @@ SUPPORTED_RESPONSE_FORMATS = {"json", "text", "verbose_json", "srt", "vtt"}
 SEGMENT_RESPONSE_FORMATS = {"verbose_json", "srt", "vtt"}
 
 
+class _TrackedWorkerOperation:
+    """Scheduler operation wrapper that marks a sync request running."""
+
+    def __init__(
+        self,
+        delegate: WorkerCall,
+        *,
+        on_prepare: Callable[[], Any],
+    ) -> None:
+        self._delegate = delegate
+        self._on_prepare = on_prepare
+
+    async def prepare(self) -> None:
+        record = self._on_prepare()
+        if record is not None and record.status is RequestStatus.CANCELLED:
+            raise SyncRequestCancelled()
+        await self._delegate.prepare()
+
+    async def execute(self) -> Any:
+        return await self._delegate.execute()
+
+    async def release(self) -> None:
+        await self._delegate.release()
+
+
 def create_app(
     config_path: Path,
     secrets_path: Path,
@@ -97,7 +138,9 @@ def create_app(
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     settings = load_settings(config_path, secrets_path)
-    return create_app_from_settings(settings, vad_detector=vad_detector, clock=clock)
+    return create_app_from_settings(
+        settings, vad_detector=vad_detector, clock=clock
+    )
 
 
 def create_app_from_settings(
@@ -118,6 +161,7 @@ def create_app_from_settings(
             await lifespan_app.state.catalog_service.stop()
             await lifespan_app.state.job_manager.stop()
             await lifespan_app.state.schedulers.close()
+            lifespan_app.state.request_store.close()
             lifespan_app.state.job_store.close()
             lifespan_app.state.control_store.close()
 
@@ -177,6 +221,9 @@ def create_app_from_settings(
         max_queued_jobs_per_model=settings.gateway.jobs.max_queued_jobs_per_model,
     )
     app.state.job_store = JobStore(settings.state_directory / JOBS_DATABASE_NAME)
+    app.state.request_store = RequestStore(
+        settings.state_directory / CONTROL_DATABASE_NAME
+    )
     app.state.job_manager = JobManager(
         settings=settings,
         store=app.state.job_store,
@@ -188,6 +235,7 @@ def create_app_from_settings(
         schedulers=app.state.schedulers,
         metrics=app.state.metrics,
         recent_errors=app.state.recent_errors,
+        request_store=app.state.request_store,
     )
     app.state.audit_service = AuditService(
         control_store,
@@ -376,226 +424,389 @@ def create_app_from_settings(
         adapter_options_value = parse_adapter_options(adapter_options)
 
         limits = settings.gateway.limits
+        job_manager = get_job_manager(request)
+        request_store = get_request_store(request)
+        audit_service = get_audit_service(request)
+        metrics = get_metrics(request)
+        request_id = get_request_id(request)
+        now = job_manager.now
+        retention_seconds = settings.gateway.jobs.retention_seconds
+        request_store.create_request(
+            request_id=request_id,
+            owner=principal.label,
+            owner_key_id=principal.key_id,
+            model=resolved_model.id,
+            response_format=requested_format,
+            created_at=now(),
+        )
+        audit_service.record(
+            actor_label=principal.label,
+            action="requests.create",
+            target=request_id,
+            outcome="success",
+            detail={
+                "model": resolved_model.id,
+                "response_format": requested_format,
+            },
+        )
+
         work_directory = settings.state_directory / "requests" / uuid.uuid4().hex
         upload_path = work_directory / f"upload{safe_suffix(file.filename)}"
         normalized_path = work_directory / "normalized.wav"
         chunks_directory = work_directory / "chunks"
-        job_manager = get_job_manager(request)
         job_manager.register_request_directory(work_directory)
 
+        def settle_cancelled() -> None:
+            current = request_store.get_request(request_id)
+            if current is None:
+                return
+            if current.status in {
+                RequestStatus(value) for value in REQUEST_TERMINAL_STATUSES
+            }:
+                return
+            _updated, transitioned = request_store.settle_cancelled(
+                request_id,
+                now=now(),
+                retention_seconds=retention_seconds,
+            )
+            if transitioned and metrics is not None:
+                metrics.record_sync_request(resolved_model.id, "cancelled")
+
+        def record_failure(exc: ApiError) -> None:
+            current = request_store.get_request(request_id)
+            if current is None:
+                return
+            if current.cancel_requested or current.status is RequestStatus.CANCELLED:
+                settle_cancelled()
+                return
+            if current.status in {
+                RequestStatus(value) for value in REQUEST_TERMINAL_STATUSES
+            }:
+                return
+            _updated, transitioned = request_store.fail_request(
+                request_id,
+                now=now(),
+                retention_seconds=retention_seconds,
+                error_code=exc.code or f"http_{exc.status_code}",
+                error_message=exc.message,
+            )
+            if transitioned:
+                if metrics is not None:
+                    metrics.record_sync_request(resolved_model.id, "failed")
+                audit_service.record(
+                    actor_label=principal.label,
+                    action="requests.fail",
+                    target=request_id,
+                    outcome="failure",
+                    detail={
+                        "model": resolved_model.id,
+                        "error": exc.code,
+                    },
+                )
+
         try:
-            work_directory.mkdir(parents=True)
-            await save_upload(file, upload_path, limits.max_upload_bytes)
-            duration_seconds = await prepare_audio(
-                upload_path,
-                normalized_path,
-                sync_max_duration_seconds=limits.sync_max_duration_seconds,
-            )
-            audio_chunks = await asyncio.to_thread(
-                build_chunks,
-                normalized_path,
-                chunks_directory,
-                get_vad_detector(request),
-                chunk_max_seconds=resolved_model.chunk_max_seconds,
-            )
-            if audio_chunks:
-                duration_seconds = max(duration_seconds, audio_chunks[-1].end)
+            try:
+                work_directory.mkdir(parents=True)
+                await save_upload(file, upload_path, limits.max_upload_bytes)
+                duration_seconds = await prepare_audio(
+                    upload_path,
+                    normalized_path,
+                    sync_max_duration_seconds=limits.sync_max_duration_seconds,
+                )
+                audio_chunks = await asyncio.to_thread(
+                    build_chunks,
+                    normalized_path,
+                    chunks_directory,
+                    get_vad_detector(request),
+                    chunk_max_seconds=resolved_model.chunk_max_seconds,
+                )
+                if audio_chunks:
+                    duration_seconds = max(duration_seconds, audio_chunks[-1].end)
 
-            segments: list[Segment] = []
-            language_value = language_hint
-            if audio_chunks:
-                if resolved_model.path is None:
-                    raise ApiError(
-                        500,
-                        "The selected model has no configured path.",
-                        error_type="server_error",
-                        code="model_misconfigured",
-                    )
-                worker_request = WorkerTranscribeRequest(
-                    request_id=get_request_id(request),
-                    model=WorkerModel(
-                        id=resolved_model.id,
-                        path=str(resolved_model.path),
-                    ),
-                    chunks=[
-                        WorkerChunk(
-                            id=chunk.id,
-                            path=str(chunk.path),
-                            start=chunk.start,
-                            end=chunk.end,
+                segments: list[Segment] = []
+                language_value = language_hint
+                if audio_chunks:
+                    if resolved_model.path is None:
+                        raise ApiError(
+                            500,
+                            "The selected model has no configured path.",
+                            error_type="server_error",
+                            code="model_misconfigured",
                         )
-                        for chunk in audio_chunks
-                    ],
-                    options=WorkerTranscribeOptions(
-                        language=language_hint,
-                        adapter_options=adapter_options_value,
-                    ),
-                )
-                router = get_worker_router(request)
-                request_id = get_request_id(request)
+                    current_before = request_store.get_request(request_id)
+                    if current_before is not None and (
+                        current_before.cancel_requested
+                        or current_before.status is RequestStatus.CANCELLED
+                    ):
+                        settle_cancelled()
+                        raise request_cancelled_error()
+                    worker_request = WorkerTranscribeRequest(
+                        request_id=request_id,
+                        model=WorkerModel(
+                            id=resolved_model.id,
+                            path=str(resolved_model.path),
+                        ),
+                        chunks=[
+                            WorkerChunk(
+                                id=chunk.id,
+                                path=str(chunk.path),
+                                start=chunk.start,
+                                end=chunk.end,
+                            )
+                            for chunk in audio_chunks
+                        ],
+                        options=WorkerTranscribeOptions(
+                            language=language_hint,
+                            adapter_options=adapter_options_value,
+                        ),
+                    )
+                    router = get_worker_router(request)
 
-                def record_worker_route(route: WorkerRoute) -> None:
-                    request.state.worker_id = route.worker_id
+                    def record_worker_route(route: WorkerRoute) -> None:
+                        request.state.worker_id = route.worker_id
 
-                operation = WorkerCall(
-                    router=router,
-                    client=get_worker_client(request),
-                    model=resolved_model,
-                    request=worker_request,
-                    request_id=request_id,
-                    on_route=record_worker_route,
-                    metrics=getattr(request.app.state, "metrics", None),
-                )
-                try:
-                    result = (
-                        await get_schedulers(request)
-                        .for_model(resolved_model.id)
-                        .run_sync(
+                    operation = _TrackedWorkerOperation(
+                        WorkerCall(
+                            router=router,
+                            client=get_worker_client(request),
+                            model=resolved_model,
+                            request=worker_request,
+                            request_id=request_id,
+                            on_route=record_worker_route,
+                            metrics=getattr(request.app.state, "metrics", None),
+                        ),
+                        on_prepare=lambda: request_store.mark_running(
+                            request_id, now=now()
+                        ),
+                    )
+                    try:
+                        result = await get_schedulers(request).for_model(
+                            resolved_model.id
+                        ).run_sync(
                             operation,
                             timeout=settings.gateway.limits.sync_max_wait_seconds,
+                            request_id=request_id,
                         )
-                    )
-                    metrics = getattr(request.app.state, "metrics", None)
-                    if metrics is not None:
-                        metrics.record_chunks_processed(
-                            resolved_model.id, len(result.chunks)
-                        )
-                except SyncWaitTimeout:
-                    logger.warning(
-                        "worker.sync_wait_timeout",
-                        extra={
-                            "event": "worker.sync_wait_timeout",
-                            "request_id": request_id,
-                            "model_id": resolved_model.id,
-                        },
-                    )
-                    raise ApiError(
-                        503,
-                        f"The synchronous request for model {resolved_model.id!r} "
-                        "waited too long for the worker. Retry later or use the "
-                        "asynchronous jobs API.",
-                        error_type="server_error",
-                        code="sync_wait_timeout",
-                        headers={"Retry-After": "5"},
-                    ) from None
-                except WorkerStartupFailed as exc:
-                    logger.warning(
-                        "worker.acquire_failed",
-                        extra={
-                            "event": "worker.acquire_failed",
-                            "request_id": request_id,
-                            "model_id": resolved_model.id,
-                            "error_code": exc.code,
-                            "error": exc.message,
-                        },
-                    )
-                    raise ApiError(
-                        503,
-                        f"The transcription worker for model {resolved_model.id!r} "
-                        f"could not be started: {exc.message}",
-                        error_type="server_error",
-                        code=exc.code,
-                        headers={"Retry-After": str(exc.retry_after)},
-                    ) from None
-                except SupervisorUnavailable as exc:
-                    logger.warning(
-                        "worker.acquire_failed",
-                        extra={
-                            "event": "worker.acquire_failed",
-                            "request_id": request_id,
-                            "model_id": resolved_model.id,
-                            "error_code": "worker_unavailable",
-                            "error": str(exc),
-                        },
-                    )
-                    raise ApiError(
-                        503,
-                        "The worker control plane is unavailable. Retry the request.",
-                        error_type="server_error",
-                        code="worker_unavailable",
-                        headers={"Retry-After": "5"},
-                    ) from None
-                except WorkerError as exc:
-                    logger.warning(
-                        "worker.transcription_failed",
-                        extra={
-                            "event": "worker.transcription_failed",
-                            "request_id": request_id,
-                            "model_id": resolved_model.id,
-                            "status_code": exc.status_code,
-                        },
-                    )
-                    raise ApiError(
-                        503,
-                        "The transcription worker is unavailable. Retry the request.",
-                        error_type="server_error",
-                        code="worker_unavailable",
-                        headers={"Retry-After": "5"},
-                    ) from None
-
-                language_value = (
-                    result.language
-                    or next(
-                        (
-                            chunk_result.language
-                            for chunk_result in result.chunks
-                            if chunk_result.language
-                        ),
-                        None,
-                    )
-                    or language_hint
-                )
-                for audio_chunk, chunk_result in zip(
-                    audio_chunks, result.chunks, strict=True
-                ):
-                    segment_text = chunk_result.text.strip()
-                    if segment_text:
-                        segments.append(
-                            Segment(
-                                start=audio_chunk.start,
-                                end=audio_chunk.end,
-                                text=segment_text,
+                        if metrics is not None:
+                            metrics.record_chunks_processed(
+                                resolved_model.id, len(result.chunks)
                             )
+                    except SyncWaitTimeout:
+                        logger.warning(
+                            "worker.sync_wait_timeout",
+                            extra={
+                                "event": "worker.sync_wait_timeout",
+                                "request_id": request_id,
+                                "model_id": resolved_model.id,
+                            },
                         )
+                        raise ApiError(
+                            503,
+                            f"The synchronous request for model {resolved_model.id!r} "
+                            "waited too long for the worker. Retry later or use the "
+                            "asynchronous jobs API.",
+                            error_type="server_error",
+                            code="sync_wait_timeout",
+                            headers={"Retry-After": "5"},
+                        ) from None
+                    except WorkerStartupFailed as exc:
+                        logger.warning(
+                            "worker.acquire_failed",
+                            extra={
+                                "event": "worker.acquire_failed",
+                                "request_id": request_id,
+                                "model_id": resolved_model.id,
+                                "error_code": exc.code,
+                                "error": exc.message,
+                            },
+                        )
+                        raise ApiError(
+                            503,
+                            f"The transcription worker for model {resolved_model.id!r} "
+                            f"could not be started: {exc.message}",
+                            error_type="server_error",
+                            code=exc.code,
+                            headers={"Retry-After": str(exc.retry_after)},
+                        ) from None
+                    except SupervisorUnavailable as exc:
+                        logger.warning(
+                            "worker.acquire_failed",
+                            extra={
+                                "event": "worker.acquire_failed",
+                                "request_id": request_id,
+                                "model_id": resolved_model.id,
+                                "error_code": "worker_unavailable",
+                                "error": str(exc),
+                            },
+                        )
+                        raise ApiError(
+                            503,
+                            "The worker control plane is unavailable. Retry the request.",
+                            error_type="server_error",
+                            code="worker_unavailable",
+                            headers={"Retry-After": "5"},
+                        ) from None
+                    except WorkerError as exc:
+                        logger.warning(
+                            "worker.transcription_failed",
+                            extra={
+                                "event": "worker.transcription_failed",
+                                "request_id": request_id,
+                                "model_id": resolved_model.id,
+                                "status_code": exc.status_code,
+                            },
+                        )
+                        raise ApiError(
+                            503,
+                            "The transcription worker is unavailable. Retry the request.",
+                            error_type="server_error",
+                            code="worker_unavailable",
+                            headers={"Retry-After": "5"},
+                        ) from None
 
-            text = " ".join(segment.text for segment in segments)
-            requested_task = task.strip().lower() or "transcribe"
-            if (
-                audio_chunks
-                and requested_format in SEGMENT_RESPONSE_FORMATS
-                and not segments
-            ):
-                raise ApiError(
-                    422,
-                    "The transcription worker returned no usable segment text; "
-                    f"response_format {requested_format!r} requires segments.",
-                    code="segments_unavailable",
-                    param="response_format",
-                )
-            if requested_format == "text":
-                return PlainTextResponse(text)
-            if requested_format == "json":
-                return JSONResponse({"text": text})
-            if requested_format == "verbose_json":
-                return JSONResponse(
-                    {
-                        "task": requested_task,
-                        "language": language_value,
-                        "duration": duration_seconds,
-                        "text": text,
-                        "segments": [
-                            {
-                                "start": segment.start,
-                                "end": segment.end,
-                                "text": segment.text,
-                            }
-                            for segment in segments
-                        ],
-                    }
-                )
-            if requested_format == "srt":
-                return PlainTextResponse(render_srt(segments))
-            return PlainTextResponse(render_vtt(segments))
+                    language_value = (
+                        result.language
+                        or next(
+                            (
+                                chunk_result.language
+                                for chunk_result in result.chunks
+                                if chunk_result.language
+                            ),
+                            None,
+                        )
+                        or language_hint
+                    )
+                    for audio_chunk, chunk_result in zip(
+                        audio_chunks, result.chunks, strict=True
+                    ):
+                        segment_text = chunk_result.text.strip()
+                        if segment_text:
+                            segments.append(
+                                Segment(
+                                    start=audio_chunk.start,
+                                    end=audio_chunk.end,
+                                    text=segment_text,
+                                )
+                            )
+
+                text = " ".join(segment.text for segment in segments)
+                requested_task = task.strip().lower() or "transcribe"
+                if (
+                    audio_chunks
+                    and requested_format in SEGMENT_RESPONSE_FORMATS
+                    and not segments
+                ):
+                    raise ApiError(
+                        422,
+                        "The transcription worker returned no usable segment text; "
+                        f"response_format {requested_format!r} requires segments.",
+                        code="segments_unavailable",
+                        param="response_format",
+                    )
+                response: Response
+                if requested_format == "text":
+                    response = PlainTextResponse(text)
+                elif requested_format == "json":
+                    response = JSONResponse({"text": text})
+                elif requested_format == "verbose_json":
+                    response = JSONResponse(
+                        {
+                            "task": requested_task,
+                            "language": language_value,
+                            "duration": duration_seconds,
+                            "text": text,
+                            "segments": [
+                                {
+                                    "start": segment.start,
+                                    "end": segment.end,
+                                    "text": segment.text,
+                                }
+                                for segment in segments
+                            ],
+                        }
+                    )
+                elif requested_format == "srt":
+                    response = PlainTextResponse(render_srt(segments))
+                else:
+                    response = PlainTextResponse(render_vtt(segments))
+
+                current = request_store.get_request(request_id)
+                if current is not None and (
+                    current.cancel_requested
+                    or current.status is RequestStatus.CANCELLED
+                ):
+                    settle_cancelled()
+                    raise request_cancelled_error()
+                if current is not None and current.status not in {
+                    RequestStatus(value) for value in REQUEST_TERMINAL_STATUSES
+                }:
+                    updated, transitioned = request_store.complete_request(
+                        request_id,
+                        now=now(),
+                        retention_seconds=retention_seconds,
+                        duration_seconds=duration_seconds,
+                        language=language_value,
+                    )
+                    if transitioned:
+                        if metrics is not None:
+                            metrics.record_sync_request(resolved_model.id, "succeeded")
+                        audit_service.record(
+                            actor_label=principal.label,
+                            action="requests.complete",
+                            target=request_id,
+                            outcome="success",
+                            detail={
+                                "model": resolved_model.id,
+                                "response_format": requested_format,
+                            },
+                        )
+                    elif updated is not None and updated.status is RequestStatus.CANCELLED:
+                        raise request_cancelled_error()
+                return response
+            except SyncRequestCancelled:
+                settle_cancelled()
+                raise request_cancelled_error() from None
+            except ApiError as exc:
+                current = request_store.get_request(request_id)
+                if current is not None and (
+                    current.cancel_requested
+                    or current.status is RequestStatus.CANCELLED
+                ):
+                    settle_cancelled()
+                    raise request_cancelled_error() from None
+                record_failure(exc)
+                raise
+            except Exception:
+                current = request_store.get_request(request_id)
+                if current is not None:
+                    if current.cancel_requested or current.status is RequestStatus.CANCELLED:
+                        settle_cancelled()
+                    elif current.status not in {
+                        RequestStatus(value) for value in REQUEST_TERMINAL_STATUSES
+                    }:
+                        _updated, transitioned = request_store.fail_request(
+                            request_id,
+                            now=now(),
+                            retention_seconds=retention_seconds,
+                            error_code="internal_error",
+                            error_message="Internal server error.",
+                        )
+                        if transitioned:
+                            if metrics is not None:
+                                metrics.record_sync_request(
+                                    resolved_model.id, "failed"
+                                )
+                            audit_service.record(
+                                actor_label=principal.label,
+                                action="requests.fail",
+                                target=request_id,
+                                outcome="failure",
+                                detail={
+                                    "model": resolved_model.id,
+                                    "error": "internal_error",
+                                },
+                            )
+                raise
         finally:
             try:
                 await file.close()
@@ -604,6 +815,7 @@ def create_app_from_settings(
                 shutil.rmtree(work_directory, ignore_errors=True)
 
     register_job_routes(v1)
+    register_request_routes(v1)
     app.include_router(v1)
     register_admin_routes(app)
     register_admin_ui(app)
