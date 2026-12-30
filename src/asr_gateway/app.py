@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, FastAPI, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Request, UploadFile, WebSocket
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from asr_contracts import (
@@ -52,6 +52,7 @@ from asr_gateway.manifest import ModelRegistry
 from asr_gateway.metrics import Metrics
 from asr_gateway.middleware import install_request_context_middleware
 from asr_gateway.observability import RecentErrorStore
+from asr_gateway.postprocess import IdentityPostProcessor, PostProcessor
 from asr_gateway.rate_limit import RateLimiter
 from asr_gateway.request_context import (
     get_audit_service,
@@ -80,6 +81,12 @@ from asr_gateway.scheduler import (
     SchedulerRegistry,
     SyncRequestCancelled,
     SyncWaitTimeout,
+)
+from asr_gateway.streaming import (
+    StreamingSessionRegistry,
+    model_streaming_payload,
+    stream_transcription,
+    streaming_limits_payload,
 )
 from asr_gateway.supervisor_client import (
     SupervisorClient,
@@ -136,10 +143,14 @@ def create_app(
     *,
     vad_detector: VoiceActivityDetector | None = None,
     clock: Callable[[], float] | None = None,
+    post_processor: PostProcessor | None = None,
 ) -> FastAPI:
     settings = load_settings(config_path, secrets_path)
     return create_app_from_settings(
-        settings, vad_detector=vad_detector, clock=clock
+        settings,
+        vad_detector=vad_detector,
+        clock=clock,
+        post_processor=post_processor,
     )
 
 
@@ -148,6 +159,7 @@ def create_app_from_settings(
     *,
     vad_detector: VoiceActivityDetector | None = None,
     clock: Callable[[], float] | None = None,
+    post_processor: PostProcessor | None = None,
 ) -> FastAPI:
     register_secrets_values(settings.secrets)
 
@@ -210,6 +222,12 @@ def create_app_from_settings(
             settings.gateway.vad.model_path,
             parameters=settings.gateway.vad.parameters(),
         )
+    )
+    app.state.post_processor = (
+        post_processor if post_processor is not None else IdentityPostProcessor()
+    )
+    app.state.streaming_sessions = StreamingSessionRegistry(
+        settings.gateway.streaming.max_concurrent_sessions
     )
     app.state.rate_limiter = RateLimiter()
     app.state.metrics = Metrics()
@@ -317,6 +335,7 @@ def create_app_from_settings(
             if principal.allows_model(model.id, model.aliases)
         ]
         resolved = await get_capability_resolver(request).resolve_many(models)
+        streaming_limits = streaming_limits_payload(get_settings(request))
         data: list[dict[str, object]] = []
         for model in models:
             effective = resolved[model.id]
@@ -330,6 +349,9 @@ def create_app_from_settings(
                     "languages": list(effective.languages),
                     "capabilities": dict(effective.capabilities),
                     "tasks": tasks_for_capabilities(effective.capabilities),
+                    "streaming": model_streaming_payload(
+                        effective.capabilities, limits=streaming_limits
+                    ),
                 }
             )
         return {"object": "list", "data": data}
@@ -817,6 +839,11 @@ def create_app_from_settings(
     register_job_routes(v1)
     register_request_routes(v1)
     app.include_router(v1)
+
+    @app.websocket("/v1/audio/stream")
+    async def audio_stream(websocket: WebSocket) -> None:
+        await stream_transcription(websocket)
+
     register_admin_routes(app)
     register_admin_ui(app)
     return app

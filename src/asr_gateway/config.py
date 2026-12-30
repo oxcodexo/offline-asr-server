@@ -46,6 +46,14 @@ DEFAULT_URL_FETCH_TIMEOUT_SECONDS = 30.0
 DEFAULT_URL_MAX_REDIRECTS = 0
 DEFAULT_SYNC_MAX_WAIT_SECONDS = 300.0
 DEFAULT_MAX_QUEUED_JOBS_PER_MODEL = 100
+DEFAULT_STREAM_MAX_FRAME_BYTES = 64 * 1024
+DEFAULT_STREAM_MAX_MESSAGE_BYTES = 16 * 1024
+DEFAULT_STREAM_MAX_SESSION_DURATION_SECONDS = 300.0
+DEFAULT_STREAM_MAX_CONCURRENT_SESSIONS = 16
+DEFAULT_STREAM_MAX_UTTERANCE_SECONDS = 30.0
+DEFAULT_STREAM_MAX_PENDING_UTTERANCES = 2
+DEFAULT_STREAM_OUTGOING_QUEUE_SIZE = 32
+DEFAULT_STREAM_MAX_BUFFERED_BYTES = 32 * 1024 * 1024
 
 
 class ConfigError(Exception):
@@ -108,6 +116,29 @@ class JobsSettings(BaseModel):
     max_queued_jobs_per_model: int = Field(
         default=DEFAULT_MAX_QUEUED_JOBS_PER_MODEL, ge=1
     )
+
+
+class StreamingSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_frame_bytes: int = Field(default=DEFAULT_STREAM_MAX_FRAME_BYTES, gt=0)
+    max_message_bytes: int = Field(default=DEFAULT_STREAM_MAX_MESSAGE_BYTES, gt=0)
+    max_session_duration_seconds: float = Field(
+        default=DEFAULT_STREAM_MAX_SESSION_DURATION_SECONDS, gt=0
+    )
+    max_concurrent_sessions: int = Field(
+        default=DEFAULT_STREAM_MAX_CONCURRENT_SESSIONS, ge=1
+    )
+    max_utterance_seconds: float = Field(
+        default=DEFAULT_STREAM_MAX_UTTERANCE_SECONDS, gt=0
+    )
+    max_pending_utterances: int = Field(
+        default=DEFAULT_STREAM_MAX_PENDING_UTTERANCES, ge=1
+    )
+    outgoing_queue_size: int = Field(
+        default=DEFAULT_STREAM_OUTGOING_QUEUE_SIZE, ge=1
+    )
+    max_buffered_bytes: int = Field(default=DEFAULT_STREAM_MAX_BUFFERED_BYTES, gt=0)
 
 
 class UrlAllowlistEntry(BaseModel):
@@ -270,6 +301,7 @@ class GatewaySettings(BaseModel):
     worker: WorkerSettings = Field(default_factory=WorkerSettings)
     supervisor: SupervisorClientSettings = Field(default_factory=SupervisorClientSettings)
     jobs: JobsSettings = Field(default_factory=JobsSettings)
+    streaming: StreamingSettings = Field(default_factory=StreamingSettings)
     url_fetch: UrlFetchSettings = Field(default_factory=UrlFetchSettings)
     vad: VadSettings = Field(default_factory=VadSettings)
     admin: AdminSettings = Field(default_factory=AdminSettings)

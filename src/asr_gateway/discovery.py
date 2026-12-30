@@ -19,20 +19,39 @@ from asr_gateway.request_context import (
     get_registry,
     get_settings,
 )
+from asr_gateway.streaming import (
+    PROTOCOL_VERSION,
+    STREAM_CONTROL_MESSAGES,
+    STREAM_ENDPOINT,
+    STREAM_EVENTS,
+    STREAM_INPUT_FORMATS,
+    model_streaming_payload,
+    streaming_limits_payload,
+)
 
 API_VERSION = "v1"
 INPUT_FORMATS = ["wav", "mp3", "m4a", "ogg", "opus", "webm", "flac"]
-EVENTS: list[str] = []
-CONTROL_MESSAGES: list[str] = []
+EVENTS: list[str] = list(STREAM_EVENTS)
+CONTROL_MESSAGES: list[str] = list(STREAM_CONTROL_MESSAGES)
 
 
-def _endpoint(method: str, path: str, summary: str, *, auth: str) -> dict[str, str]:
-    return {
+def _endpoint(
+    method: str,
+    path: str,
+    summary: str,
+    *,
+    auth: str,
+    protocol: str | None = None,
+) -> dict[str, str]:
+    endpoint = {
         "method": method,
         "path": path,
         "summary": summary,
         "auth": auth,
     }
+    if protocol is not None:
+        endpoint["protocol"] = protocol
+    return endpoint
 
 
 def _endpoints() -> list[dict[str, str]]:
@@ -46,6 +65,13 @@ def _endpoints() -> list[dict[str, str]]:
             "/v1/audio/transcriptions",
             "Synchronous transcription",
             auth=bearer,
+        ),
+        _endpoint(
+            "GET",
+            STREAM_ENDPOINT,
+            "WebSocket streaming transcription with gateway-buffered utterances",
+            auth=bearer,
+            protocol="websocket",
         ),
         _endpoint(
             "POST", "/v1/jobs", "Create a durable transcription job", auth=bearer
@@ -79,7 +105,9 @@ def _endpoints() -> list[dict[str, str]]:
 
 
 def _model_payload(
-    model: ModelEntry, effective: EffectiveModelCapabilities
+    model: ModelEntry,
+    effective: EffectiveModelCapabilities,
+    streaming_limits: dict[str, int | float],
 ) -> dict[str, Any]:
     return {
         "id": model.id,
@@ -89,6 +117,9 @@ def _model_payload(
         "languages": list(effective.languages),
         "capabilities": dict(effective.capabilities),
         "tasks": tasks_for_capabilities(effective.capabilities),
+        "streaming": model_streaming_payload(
+            effective.capabilities, limits=streaming_limits
+        ),
         "worker_reported": effective.worker_reported,
     }
 
@@ -123,9 +154,13 @@ async def build_discovery(
     resolver = get_capability_resolver(request)
     resolved = await resolver.resolve_many(selected)
     ordered_effects = [resolved[model.id] for model in selected]
-    model_entries = [_model_payload(model, resolved[model.id]) for model in selected]
     settings = get_settings(request)
     limits = settings.gateway.limits
+    streaming_limits = streaming_limits_payload(settings)
+    model_entries = [
+        _model_payload(model, resolved[model.id], streaming_limits)
+        for model in selected
+    ]
     features = _aggregate_features(ordered_effects)
     clock = getattr(request.app.state, "clock", None)
     generated_at = float(clock()) if callable(clock) else 0.0
@@ -139,9 +174,14 @@ async def build_discovery(
         "events": list(EVENTS),
         "control_messages": list(CONTROL_MESSAGES),
         "streaming": {
-            "supported": False,
+            "supported": True,
+            "mode": "pseudo_streaming",
+            "endpoint": STREAM_ENDPOINT,
+            "protocol_version": PROTOCOL_VERSION,
+            "input_formats": list(STREAM_INPUT_FORMATS),
             "events": list(EVENTS),
             "control_messages": list(CONTROL_MESSAGES),
+            "limits": streaming_limits,
         },
         "features": features,
         "limits": {
@@ -151,6 +191,7 @@ async def build_discovery(
             "sync_max_wait_seconds": limits.sync_max_wait_seconds,
             "max_base64_bytes": limits.max_base64_bytes,
             "max_queued_jobs_per_model": settings.gateway.jobs.max_queued_jobs_per_model,
+            "streaming": streaming_limits,
         },
         "models": model_entries,
     }

@@ -150,6 +150,19 @@ Rules:
 - Workers must not fabricate timestamps. Segment timestamps are derived by the gateway from
   chunk offsets; empty chunk text is allowed and never replaced with invented text.
 
+## Gateway WebSocket streaming
+
+Workers do not need a streaming transport to serve `/v1/audio/stream`. The
+gateway performs VAD, endpointing, chunking, and event shaping, then dispatches
+each committed utterance through the normal scheduler and `POST /transcribe`
+contract. This is `pseudo_streaming`: a `partial` event is a preview of the
+completed worker transcription emitted immediately before its `final`, not
+token-level streaming. Workers that declare `capabilities.streaming = true` are
+reported with `native_worker_streaming = true` in discovery and stream session
+status, but batch workers continue to use the same chunk request path. See
+[`docs/streaming.md`](streaming.md) for the endpoint protocol, controls, events,
+limits, backpressure, and cleanup semantics.
+
 ## Fake worker
 
 The default test harness runs `asr_fake_worker`, which implements this contract without a GPU,
