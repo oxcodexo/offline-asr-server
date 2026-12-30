@@ -449,6 +449,15 @@ class ControlStore:
     ) -> None:
         timestamp = self._clock() if now is None else now
         with self._transaction() as connection:
+            model_ids = [model.id for model in models]
+            if model_ids:
+                placeholders = ", ".join("?" for _ in model_ids)
+                connection.execute(
+                    f"DELETE FROM models WHERE id NOT IN ({placeholders})",
+                    tuple(model_ids),
+                )
+            else:
+                connection.execute("DELETE FROM models")
             for position, model in enumerate(models):
                 payload = {
                     key: value
