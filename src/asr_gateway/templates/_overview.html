@@ -18,6 +18,12 @@
     <a href="/admin/jobs">Inspect jobs</a>
   </article>
   <article class="card">
+    <h2>Sync requests</h2>
+    <p class="big">{{ overview.requests.total }} <span class="muted">tracked</span></p>
+    <p class="muted">{{ overview.requests.queued }} queued · {{ overview.requests.running }} running · {{ overview.requests.failed }} failed · {{ overview.requests.cancelled }} cancelled</p>
+    <a href="/admin/requests">Inspect requests</a>
+  </article>
+  <article class="card">
     <h2>Catalog sync</h2>
     <p class="big">
       {% if overview.catalog.sync.synchronized %}
