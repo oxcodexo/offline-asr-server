@@ -324,6 +324,48 @@ def build_api_catalog(
             curl=f'curl -sS -H "Authorization: Bearer {admin}" "$BASE_URL/v1/admin/models/catalog"',
         ),
         _endpoint(
+            "GET",
+            "/v1/admin/models/discovery",
+            "Model directory discovery state",
+            auth=admin_auth,
+            description=(
+                "Canonical models directory scan, detected snapshots, validation "
+                "errors, and summary counts."
+            ),
+            curl=(
+                f'curl -sS -H "Authorization: Bearer {admin}" '
+                '"$BASE_URL/v1/admin/models/discovery"'
+            ),
+        ),
+        _endpoint(
+            "POST",
+            "/v1/admin/models/rescan",
+            "Re-scan the canonical models directory",
+            auth=admin_auth,
+            description=(
+                "Validates snapshots, auto-registers/enables new valid models, "
+                "updates existing entries, and reports added/updated/removed IDs."
+            ),
+            curl=(
+                f'curl -sS -X POST -H "Authorization: Bearer {admin}" '
+                '"$BASE_URL/v1/admin/models/rescan"'
+            ),
+        ),
+        _endpoint(
+            "DELETE",
+            "/v1/admin/models/{model_id}",
+            "Remove a model or invalid snapshot from the catalogue",
+            auth=admin_auth,
+            description=(
+                "Drains and removes a stored model from the catalogue and supervisor, "
+                "or tombstones an invalid snapshot so re-scans do not resurrect it."
+            ),
+            curl=(
+                f'curl -sS -X DELETE -H "Authorization: Bearer {admin}" '
+                '"$BASE_URL/v1/admin/models/fihria-asr-1.7b"'
+            ),
+        ),
+        _endpoint(
             "POST",
             "/v1/admin/models/{model_id}/enable",
             "Enable a stored model",

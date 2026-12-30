@@ -68,6 +68,8 @@ speech_pad_ms = 30
 
 [manifest]
 path = "models.toml"
+# Canonical read-only model directory scanned at startup and on admin rescan.
+models_dir = "@MODELS_DIR@"
 
 # Admin UI/session controls. The UI at /admin and /v1/admin API are enabled
 # when config/secrets.toml has an [admin] table (generated on first launch).

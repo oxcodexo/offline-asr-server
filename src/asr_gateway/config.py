@@ -227,6 +227,7 @@ class ManifestSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     path: Path
+    models_dir: Path | None = None
 
 
 class VadSettings(BaseModel):
@@ -457,6 +458,10 @@ def load_settings(config_path: Path, secrets_path: Path) -> Settings:
     config_directory = config_path.parent
     gateway.state.directory = _resolve_path(config_directory, gateway.state.directory)
     gateway.manifest.path = _resolve_path(config_directory, gateway.manifest.path)
+    if gateway.manifest.models_dir is not None:
+        gateway.manifest.models_dir = _resolve_path(
+            config_directory, gateway.manifest.models_dir
+        )
     if gateway.vad.model_path is not None:
         gateway.vad.model_path = _resolve_path(config_directory, gateway.vad.model_path)
         if not gateway.vad.model_path.is_file():
