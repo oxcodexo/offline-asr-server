@@ -111,6 +111,7 @@ def write_gateway_files(
     ops_port: int | None = None,
     chunk_max_seconds: float = 30.0,
     worker_concurrency: int = 1,
+    models_dir: Path | str | None = None,
 ) -> GatewayFiles:
     model_path = root / "models" / model_id
     model_path.mkdir(parents=True, exist_ok=True)
@@ -147,6 +148,11 @@ def write_gateway_files(
             f"port = {ops_port}\n"
         )
     allowlist = [] if url_allowlist is None else url_allowlist
+    models_dir_line = (
+        ""
+        if models_dir is None
+        else f"models_dir = {json.dumps(str(models_dir))}\n"
+    )
     config.write_text(
         "[server]\n"
         'host = "127.0.0.1"\n'
@@ -171,7 +177,8 @@ def write_gateway_files(
         "\n[worker]\n"
         "request_timeout_seconds = 30.0\n"
         "\n[manifest]\n"
-        f"path = {json.dumps(str(manifest))}\n",
+        f"path = {json.dumps(str(manifest))}\n"
+        f"{models_dir_line}",
         encoding="utf-8",
     )
 

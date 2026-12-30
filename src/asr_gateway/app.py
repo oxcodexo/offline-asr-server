@@ -256,6 +256,7 @@ def create_app_from_settings(
         supervisor_configured=supervisor_url is not None,
         max_queued_jobs_per_model=settings.gateway.jobs.max_queued_jobs_per_model,
         retention_seconds=settings.gateway.jobs.retention_seconds,
+        models_dir=settings.gateway.manifest.models_dir,
     )
     app.state.key_service = KeyService(
         control_store,

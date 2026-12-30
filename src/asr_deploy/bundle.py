@@ -149,6 +149,7 @@ BUNDLE_LIBRARY_FILES: tuple[str, ...] = (
     "lib/asr_gateway/capabilities.py",
     "lib/asr_gateway/languages.py",
     "lib/asr_gateway/manifest.py",
+    "lib/asr_gateway/model_discovery.py",
     "lib/asr_gateway/toml_io.py",
 )
 
@@ -252,6 +253,7 @@ def _source_library_files(repo_root: Path) -> list[tuple[Path, str]]:
         "capabilities.py",
         "languages.py",
         "manifest.py",
+        "model_discovery.py",
         "toml_io.py",
     ):
         mapping.append((gateway_dir / name, f"lib/asr_gateway/{name}"))

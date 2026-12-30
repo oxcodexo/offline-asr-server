@@ -13,6 +13,28 @@
     <h2>Model catalog</h2>
     <span class="muted">{{ models|length }} model(s) · generation {{ generation }}</span>
   </div>
+  <div class="panel-head">
+    <div>
+      <span class="muted">
+        Discovery:
+        {% if discovery.configured %}
+          <code>{{ discovery.models_dir }}</code>
+          · {{ discovery.summary.valid }} valid / {{ discovery.summary.invalid }} invalid
+        {% else %}
+          not configured
+        {% endif %}
+      </span>
+      {% if discovery.directory_error %}
+      <div class="error-text small">{{ discovery.directory_error.message }}</div>
+      {% endif %}
+    </div>
+    {% if discovery.configured %}
+    <form method="post" action="/admin/models/rescan" class="inline">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-small btn-primary">Rescan</button>
+    </form>
+    {% endif %}
+  </div>
   <div class="table-wrap">
     <table>
       <thead>
@@ -29,10 +51,19 @@
           </td>
           <td>
             <span class="status status-{{ model.status }}">{{ model.status }}</span>
+            {% if model.readiness %}<div class="muted small">readiness: {{ model.readiness }}</div>{% endif %}
             {% if model.not_in_toml %}<div><span class="badge badge-warn">not in TOML</span></div>{% endif %}
             {% if model.transitioning %}<div class="muted small">Draining active jobs…</div>{% endif %}
+            {% for error in model.validation_errors or [] %}
+            <div class="error-text small">
+              {{ error.code }}: {{ error.message }}{% if error.file %} ({{ error.file }}){% endif %}
+            </div>
+            {% endfor %}
           </td>
-          <td>{{ model.adapter or "—" }}</td>
+          <td>
+            {{ model.adapter or "—" }}
+            {% if model.runtime %}<div class="muted small">{{ model.runtime }}</div>{% endif %}
+          </td>
           <td>
             {% if model.worker_url %}<code>{{ model.worker_url }}</code>
             {% else %}<span class="muted">supervisor</span>{% endif %}
@@ -53,6 +84,7 @@
             <div>source enabled: {{ "yes" if model.source_enabled else "no" }}</div>
           </td>
           <td class="actions">
+            {% if model.status != "invalid" %}
             {% if not model.enabled %}
             <form method="post" action="/admin/models/{{ model.id|urlencode }}/enable" class="inline">
               <input type="hidden" name="_csrf" value="{{ csrf_token }}">
@@ -68,6 +100,11 @@
               <button type="submit" class="btn btn-small btn-danger" data-confirm="Force-stop cancels all active and queued jobs for this model. Continue?">Force stop</button>
             </form>
             {% endif %}
+            {% endif %}
+            <form method="post" action="/admin/models/{{ model.id|urlencode }}/remove" class="inline">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-small btn-danger" data-confirm="Remove this entry from the catalogue?">Remove</button>
+            </form>
           </td>
         </tr>
         {% endfor %}
