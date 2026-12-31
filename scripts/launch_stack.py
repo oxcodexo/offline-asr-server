@@ -253,6 +253,7 @@ def _verify_template_contents(root: Path, config: StackConfig) -> dict[str, str]
         f"{root / 'state'}:{root / 'state'}",
         f"{config.models_dir}:{config.models_dir}:ro",
         "asr_edge:",
+        "      - asr_edge\n",
     ):
         if expected not in compose_text:
             raise LaunchError(
@@ -478,6 +479,39 @@ def _wait_for_ready(
     )
 
 
+def _compose_published_port(
+    root: Path, service: str, container_port: int
+) -> str | None:
+    result = subprocess.run(
+        _compose_command(root, "port", service, str(container_port)),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return lines[0] if lines else None
+
+
+def _verify_published_ports(root: Path, config: StackConfig) -> None:
+    missing = [
+        port
+        for port in (config.api_port, config.ops_port)
+        if _compose_published_port(root, "gateway", port) is None
+    ]
+    if missing:
+        raise LaunchError(
+            "gateway container did not publish host port(s): "
+            + ", ".join(str(port) for port in missing)
+            + "; Docker only publishes ports through a non-internal network. "
+            "Ensure gateway is attached to asr_edge in "
+            "templates/compose.runtime.yaml, then run "
+            f"`docker compose --project-directory {root} "
+            f"-f {root / 'compose.runtime.yaml'} down --timeout 30` and launch again"
+        )
+
+
 def _start_stack(
     root: Path, config: StackConfig, *, timeout: float, printer: Callable[[str], None]
 ) -> None:
@@ -495,6 +529,8 @@ def _start_stack(
     result = subprocess.run(command, check=False)
     if result.returncode != 0:
         raise LaunchError(f"docker compose up failed (exit {result.returncode})")
+
+    _verify_published_ports(root, config)
 
     ready_url = f"http://127.0.0.1:{config.ops_port}/readyz"
     printer(f"Waiting for gateway readiness at {ready_url} (timeout {timeout:g}s) ...")

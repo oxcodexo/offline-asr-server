@@ -277,7 +277,46 @@ docker compose --project-directory /opt/asr-server \
 
 The services use `restart: unless-stopped`; enable Docker at boot. If a port is
 already bound, edit only `stack.toml` ports and rerun `launch_stack.py` (do not
-edit `compose.runtime.yaml` or `config/gateway.toml` by hand). Shared state is
+edit `compose.runtime.yaml` or `config/gateway.toml` by hand).
+
+### Updating an existing stack on the air-gapped target
+
+Docker images do not contain the launcher, templates, or `stack.toml`. Updating
+images alone is sufficient only when the change is limited to application code
+under `src/` or `docker/`. When a release changes `scripts/launch_stack.py` or
+anything under `templates/`, also update the code-only package files on the
+target; otherwise the old launcher keeps rendering the old runtime configs.
+
+On the connected build host, rebuild the package archive after updating the
+repository:
+
+```sh
+python3 scripts/package_stack.py --force \
+  --archive dist/asr-stack/asr-stack-code.tar.gz
+```
+
+Transfer the archive and the changed image tarballs, then on the target install
+only the code/template files into the existing stack root instead of extracting
+the archive over it (extracting would overwrite `config/secrets.toml`):
+
+```sh
+rm -rf /tmp/asr-package-update
+mkdir -p /tmp/asr-package-update
+tar -xzf /path/to/asr-stack-code.tar.gz -C /tmp/asr-package-update
+
+sudo cp /tmp/asr-package-update/asr-server/launch_stack.py /data/stack/asr/launch_stack.py
+sudo cp /tmp/asr-package-update/asr-server/templates/* /data/stack/asr/templates/
+
+sudo python3 /data/stack/asr/launch_stack.py --verify-only
+sudo python3 /data/stack/asr/launch_stack.py
+```
+
+Keep the target's existing `config/secrets.toml`, `stack.toml`, `models/`, and
+`state/`. The launcher regenerates `compose.runtime.yaml` and `config/*.toml`
+from `stack.toml` and `templates/`. It also verifies that the rendered Compose
+template attaches the gateway to `asr_edge` and, after `docker compose up`,
+checks that host ports are actually published before waiting on `/readyz`, so a
+stale template fails immediately instead of timing out. Shared state is
 under `state/` in the stack directory (`<stack-root>/state`, owned
 `10001:10001`, mode `0750`); job retention, `/metrics`, `/v1/admin`, logs, and
 backup guidance in section 6 of the legacy workflow apply with these new paths.

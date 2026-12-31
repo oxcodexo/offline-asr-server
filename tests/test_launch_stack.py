@@ -318,6 +318,53 @@ def test_rendered_port_mismatch_is_rejected(tmp_path: Path) -> None:
         )
 
 
+def test_gateway_without_asr_edge_attachment_is_rejected(tmp_path: Path) -> None:
+    root, _ = _make_stack_root(tmp_path)
+    compose_template = root / "templates" / "compose.runtime.yaml"
+    compose_template.write_text(
+        compose_template.read_text(encoding="utf-8").replace(
+            "      - asr_edge\n", "", 1
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        launch_stack.LaunchError,
+        match="missing expected content: .*asr_edge",
+    ):
+        launch_stack._verify_template_contents(
+            root, launch_stack._load_stack_config(root)
+        )
+
+
+def test_missing_published_port_is_reported_before_readiness_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _ = _make_stack_root(tmp_path)
+    config = launch_stack._load_stack_config(root)
+    results = [
+        subprocess.CompletedProcess(
+            ["docker", "compose", "port", "gateway", str(config.api_port)],
+            0,
+            "0.0.0.0:1111\n",
+            "",
+        ),
+        subprocess.CompletedProcess(
+            ["docker", "compose", "port", "gateway", str(config.ops_port)],
+            1,
+            "",
+            "no public port published",
+        ),
+    ]
+    monkeypatch.setattr(
+        launch_stack.subprocess, "run", lambda *_args, **_kwargs: results.pop(0)
+    )
+    with pytest.raises(
+        launch_stack.LaunchError,
+        match=rf"did not publish host port\(s\): {config.ops_port}",
+    ):
+        launch_stack._verify_published_ports(root, config)
+
+
 def test_unexpanded_placeholder_is_rejected(tmp_path: Path) -> None:
     root, _ = _make_stack_root(tmp_path)
     models_template = root / "templates" / "models.toml"
