@@ -108,7 +108,12 @@ def install_admin_security_middleware(app: FastAPI) -> None:
     ) -> Response:
         response: Response = await call_next(request)
         path = request.url.path
-        if path == "/admin" or path.startswith("/admin/") or path.startswith("/v1/admin"):
+        if (
+            path == "/admin"
+            or path.startswith("/admin/")
+            or path.startswith("/v1/admin")
+            or path in {"/catalog", "/api-reference"}
+        ):
             response.headers.setdefault("Content-Security-Policy", ADMIN_CSP)
             response.headers.setdefault("X-Content-Type-Options", "nosniff")
             response.headers.setdefault("X-Frame-Options", "DENY")
@@ -148,18 +153,28 @@ def _redirect(url: str, *, status_code: int = 303) -> RedirectResponse:
     return RedirectResponse(url, status_code=status_code)
 
 
-def _require_ui_session(request: Request) -> AdminSession | Response:
+def _optional_ui_session(request: Request) -> AdminSession | None:
     settings = get_settings(request)
     if not settings.admin_configured:
-        raise ApiError(404, "The admin UI is not enabled.", code="not_found")
+        return None
     manager: AdminSessionManager = request.app.state.admin_sessions
     session = manager.get_session(request.cookies.get(SESSION_COOKIE_NAME))
     if session is None:
-        return _redirect("/admin/login")
+        return None
     request.state.admin_session = session
     request.state.admin_session_id = session.session_id
     request.state.admin_actor = session.label
     request.state.api_key_label = session.label
+    return session
+
+
+def _require_ui_session(request: Request) -> AdminSession | Response:
+    settings = get_settings(request)
+    if not settings.admin_configured:
+        raise ApiError(404, "The admin UI is not enabled.", code="not_found")
+    session = _optional_ui_session(request)
+    if session is None:
+        return _redirect("/admin/login")
     return session
 
 
@@ -1000,9 +1015,10 @@ def register_admin_ui(app: Any) -> None:
     # -- API reference ----------------------------------------------------
 
     async def catalog_page(request: Request) -> Response:
-        session = _require_ui_session(request)
-        if isinstance(session, Response):
-            return session
+        # The API reference is intentionally public; admin pages and the
+        # /v1/admin JSON API remain authenticated. Attach any existing session
+        # only so logged-in operators keep the admin navigation.
+        _optional_ui_session(request)
         service = get_catalog_service(request)
         catalog = build_api_catalog(
             base_url=str(request.base_url).rstrip("/"),
@@ -1020,6 +1036,10 @@ def register_admin_ui(app: Any) -> None:
     ui.add_api_route("/api-reference", catalog_page, methods=["GET"])
 
     app.include_router(ui)
+    app.add_api_route("/catalog", catalog_page, methods=["GET"], include_in_schema=False)
+    app.add_api_route(
+        "/api-reference", catalog_page, methods=["GET"], include_in_schema=False
+    )
 
 
 __all__ = [

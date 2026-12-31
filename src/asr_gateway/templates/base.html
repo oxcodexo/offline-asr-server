@@ -35,6 +35,10 @@
         <button type="submit" class="btn btn-small btn-danger">Log out all</button>
       </form>
     </div>
+    {% else %}
+    <nav aria-label="Public navigation">
+      <a href="/admin/catalog" class="{{ 'active' if active == 'catalog' else '' }}">API Reference</a>
+    </nav>
     {% endif %}
   </header>
   <main class="container">

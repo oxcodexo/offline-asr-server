@@ -378,6 +378,22 @@ def test_admin_ui_login_session_csrf_pages_and_key_flow(
         assert login_page.headers["referrer-policy"] == "no-referrer"
         assert login_page.headers["cache-control"] == "no-store"
         assert login_page.headers["pragma"] == "no-cache"
+        assert "/admin/catalog" in login_page.text
+
+        for path in (
+            "/admin/catalog",
+            "/admin/api-reference",
+            "/catalog",
+            "/api-reference",
+        ):
+            public_catalog = client.get(path, follow_redirects=False)
+            assert public_catalog.status_code == 200, (path, public_catalog.text)
+            assert "API Reference" in public_catalog.text
+            assert "/v1/admin/models" in public_catalog.text
+            assert "Sign in" not in public_catalog.text
+            assert public_catalog.headers["content-security-policy"].startswith(
+                "default-src 'self'"
+            )
 
         asset = client.get("/admin/static/app.js")
         assert asset.status_code == 200
@@ -589,6 +605,9 @@ def test_admin_ui_disabled_without_admin_key_and_public_docs_disabled(
         for path in ("/admin", "/admin/login", "/v1/admin/overview"):
             response = client.get(path)
             assert response.status_code == 404, (path, response.text)
+        public_catalog = client.get("/admin/catalog")
+        assert public_catalog.status_code == 200
+        assert "API Reference" in public_catalog.text
         for path in ("/docs", "/redoc", "/openapi.json"):
             assert client.get(path).status_code == 404
 

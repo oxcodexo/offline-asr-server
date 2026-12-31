@@ -220,7 +220,9 @@ The gateway serves a browser admin UI at `/admin` (Overview, Models, API Keys,
 Jobs, Errors, Audit, and API Reference pages) and the JSON API under
 `/v1/admin` on the public gateway listener. Both require the separate `[admin]`
 key; the UI logs in with it and the API uses
-`Authorization: Bearer <admin-key>`. If no admin key is configured, admin
+`Authorization: Bearer <admin-key>`. The API Reference page at `/admin/catalog`
+(also `/catalog`, `/admin/api-reference`, and `/api-reference`) is public and
+does not require a session or admin key. If no admin key is configured, admin
 routes return `404`. Regular API keys receive `403`, and missing or invalid
 admin credentials receive `401`. Admin keys and managed key secrets are never
 logged. See `docs/deployment.md` for TLS reverse-proxy/SSH-tunnel guidance.

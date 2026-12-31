@@ -294,10 +294,12 @@ mutating forms are CSRF-protected, and failed logins are rate-limited per
 client IP. The UI includes Overview, Models, API Keys, Jobs, Errors, Audit,
 and API Reference pages; the same operations are available as the documented
 `/v1/admin/*` JSON API with `Authorization: Bearer <admin-key>`. The API
-Reference page covers the public gateway API, `/v1/admin`, ops endpoints, and
-read-only supervisor/worker internal contract summaries with copyable curl
-examples. Public FastAPI docs endpoints (`/docs`, `/redoc`, `/openapi.json`)
-are disabled by default (`expose_docs = false`).
+Reference page is public at `/admin/catalog` (aliases `/catalog`,
+`/admin/api-reference`, `/api-reference`) and needs no login or admin key; it
+covers the public gateway API, `/v1/admin`, ops endpoints, and read-only
+supervisor/worker internal contract summaries with copyable curl examples.
+Public FastAPI docs endpoints (`/docs`, `/redoc`, `/openapi.json`) are disabled
+by default (`expose_docs = false`).
 
 - **Models and imports:** the control database is authoritative for enable
   and disable toggles. Enabling validates the complete manifest and starts the
@@ -963,9 +965,10 @@ The browser admin UI is served by the gateway on the public listener at
 `/admin` (log in with the `[admin]` bootstrap key from `config/secrets.toml`)
 and calls the same service layer as the JSON API under `/v1/admin`. Both are
 disabled (`404`) when `[admin]` is absent. The full endpoint contract, schemas,
-live model data, and copyable curl examples are available on the UI's API
-Reference page and `GET /v1/admin/catalog`; public FastAPI docs endpoints are
-disabled unless `expose_docs = true`.
+live model data, and copyable curl examples are available on the public UI API
+Reference page at `/admin/catalog` (also `/catalog`, `/admin/api-reference`,
+and `/api-reference`) and the admin-authenticated `GET /v1/admin/catalog`;
+public FastAPI docs endpoints are disabled unless `expose_docs = true`.
 
 Admin routes are served on the public gateway listener under `/v1/admin` and
 require the `[admin]` key from `config/secrets.toml` as

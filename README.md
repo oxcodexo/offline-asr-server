@@ -100,6 +100,8 @@ models directory, add API keys in `config/secrets.toml`, and launch with `sudo p
 on the target. First-run secrets include a generated `[admin]` bootstrap key for the browser admin UI
 at `/admin` and the `/v1/admin` JSON API (models, API keys, jobs, errors, audit, and the full API
 reference); use an SSH tunnel or TLS reverse proxy, never expose `/admin` on untrusted plain HTTP.
+The API reference itself is public at `/admin/catalog` (also `/catalog`,
+`/admin/api-reference`, and `/api-reference`) and requires no login.
 The authoritative model/key/audit state lives in `state/control.sqlite3`, seeded once from
 `models.toml` and managed through the UI/API (including previewed TOML imports and key rotation).
 The legacy full-image bundle workflow remains available for explicitly transferring
