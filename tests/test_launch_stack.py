@@ -188,6 +188,10 @@ def test_changing_only_stack_toml_ports_and_models_dir_changes_rendered_values(
     assert '"1111:1111"' in compose
     assert '"127.0.0.1:1112:1112"' in compose
     assert "http://127.0.0.1:1112/readyz" in compose
+    # Docker only publishes ports through a non-internal network with a
+    # gateway, so the gateway must be attached to asr_edge as well.
+    assert "- asr_edge" in compose
+    assert "asr_edge:" in compose
     assert f"{root / 'state'}:{root / 'state'}" in compose
     assert f"{root / 'models'}:{root / 'models'}:ro" in compose
     assert (

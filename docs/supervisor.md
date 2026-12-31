@@ -6,7 +6,10 @@ per-model worker containers:
 - **gateway** — public OpenAI-compatible API on `:8080`, browser admin UI at
   `/admin` plus the `/v1/admin` API when an `[admin]` key is configured,
   plus an ops listener on host `127.0.0.1:9090` (`/healthz`, `/readyz`,
-  `/metrics`). It never has Docker access.
+  `/metrics`). It never has Docker access. It joins both `asr_internal` (to
+  reach the supervisor and workers) and the non-internal `asr_edge` network
+  (Docker only publishes host ports through a non-internal bridge with a
+  gateway).
 - **supervisor** — private control plane on the internal network (`:9100`).
   It is the only service with `/var/run/docker.sock` and creates/starts/stops
   one worker container per enabled model.

@@ -140,7 +140,6 @@ def test_docker_create_payload_renders_read_only_binds_and_declared_gpus(
     assert host_config["DeviceRequests"] == [
         {
             "Driver": "nvidia",
-            "Count": 1,
             "DeviceIDs": ["2"],
             "Capabilities": [["gpu"]],
         }

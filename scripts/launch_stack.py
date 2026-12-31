@@ -252,6 +252,7 @@ def _verify_template_contents(root: Path, config: StackConfig) -> dict[str, str]
         "pull_policy: never",
         f"{root / 'state'}:{root / 'state'}",
         f"{config.models_dir}:{config.models_dir}:ro",
+        "asr_edge:",
     ):
         if expected not in compose_text:
             raise LaunchError(

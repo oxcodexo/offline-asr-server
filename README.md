@@ -79,7 +79,8 @@ and one small generic model using `scripts/check_worker_transformers5.py`.
 creates, health-checks, recreates, and idle-unloads one Docker container per enabled model from
 pinned runtime images on the private `asr_internal` network. Only the gateway publishes ports
 (`8080` public, `127.0.0.1:9090` ops) and the supervisor is the only service with Docker socket
-access. Copy `config/gateway.example.toml`, `config/supervisor.example.toml`,
+access. The gateway joins both `asr_internal` and a non-internal `asr_edge` network because Docker
+only publishes ports through a non-internal bridge with a gateway. Copy `config/gateway.example.toml`, `config/supervisor.example.toml`,
 `config/models.example.toml`, and `config/secrets.example.toml` to non-example files, prepare the
 host `/models` and `/var/lib/asr` directories, build the desired worker image with the tag in
 `config/supervisor.toml`, then run `docker compose up -d --build`.

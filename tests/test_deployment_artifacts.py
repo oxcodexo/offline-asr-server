@@ -36,6 +36,10 @@ def test_compose_runs_only_gateway_and_supervisor_with_restart_healthchecks() ->
 
     assert compose["networks"]["asr_internal"]["name"] == "asr_internal"
     assert compose["networks"]["asr_internal"]["internal"] is True
+    assert compose["networks"]["asr_edge"]["name"] == "asr_edge"
+    assert compose["networks"]["asr_edge"].get("internal") is not True
+    assert services["supervisor"]["networks"] == ["asr_internal"]
+    assert services["gateway"]["networks"] == ["asr_internal", "asr_edge"]
 
 
 def test_compose_publishes_only_gateway_public_and_localhost_ops_ports() -> None:

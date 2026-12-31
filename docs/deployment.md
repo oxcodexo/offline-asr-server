@@ -20,7 +20,11 @@ The target stack has two long-running Compose services:
 - `gateway` — public OpenAI-compatible API (configured by `stack.toml`, default
   `:1111`), browser admin UI at `/admin` plus the `/v1/admin/*` JSON API, ops
   listener bound on host `127.0.0.1:1112` (`/healthz`, `/readyz`, `/metrics`),
-  shared state mounted read-write, no Docker socket.
+  shared state mounted read-write, no Docker socket. It is dual-homed on the
+  internal `asr_internal` network and the non-internal `asr_edge` network:
+  Docker only publishes host port mappings through a non-internal bridge with a
+  gateway, so an internal-only gateway starts healthy but silently gets no
+  `ports` mappings.
 - `supervisor` — private control plane on the internal `asr_internal` network,
   the only service with `/var/run/docker.sock`; it creates/starts/stops one
   worker container per enabled model from the pinned worker images.

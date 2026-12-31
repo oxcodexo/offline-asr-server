@@ -96,15 +96,21 @@ def build_create_payload(spec: ContainerSpec) -> dict[str, Any]:
         "AutoRemove": False,
     }
     if spec.device_requests:
-        host_config["DeviceRequests"] = [
-            {
+        device_requests: list[dict[str, Any]] = []
+        for request in spec.device_requests:
+            item: dict[str, Any] = {
                 "Driver": request.driver,
-                "Count": len(request.device_ids),
-                "DeviceIDs": list(request.device_ids),
                 "Capabilities": [list(capability) for capability in request.capabilities],
             }
-            for request in spec.device_requests
-        ]
+            if request.device_ids:
+                # Docker rejects DeviceRequests that set both Count and
+                # DeviceIDs ("cannot set both Count and DeviceIDs on device
+                # request"). Explicit GPU IDs use DeviceIDs only.
+                item["DeviceIDs"] = list(request.device_ids)
+            else:
+                item["Count"] = -1
+            device_requests.append(item)
+        host_config["DeviceRequests"] = device_requests
 
     payload: dict[str, Any] = {
         "Image": spec.image,

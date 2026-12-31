@@ -61,7 +61,11 @@ services:
       - "@STACK_ROOT@/state:@STACK_ROOT@/state"
       - "@MODELS_DIR@:@MODELS_DIR@:ro"
     networks:
+      # Docker only publishes ports through a non-internal network with a
+      # gateway. Keep supervisor/workers on asr_internal and dual-home the
+      # gateway on asr_edge so its host port mappings are actually created.
       - asr_internal
+      - asr_edge
     healthcheck:
       test:
         - CMD
@@ -77,3 +81,5 @@ networks:
   asr_internal:
     name: asr_internal
     internal: true
+  asr_edge:
+    name: asr_edge
